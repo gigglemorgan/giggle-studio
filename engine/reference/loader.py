@@ -6,6 +6,7 @@ to FP32, and binds them into PyTorch parameters.
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import logging
 from pathlib import Path
@@ -39,7 +40,7 @@ def get_field_val(reader: gguf.GGUFReader, key: str, default: Any = None) -> Any
 
 def parse_model_config(reader: gguf.GGUFReader) -> ModelConfig:
     """Parse GGUF metadata into a ModelConfig instance."""
-    arch = get_field_val(reader, "general.architecture", "qwen2")
+    arch = str(get_field_val(reader, "general.architecture", "qwen2")).lower()
 
     hidden_size = int(get_field_val(reader, f"{arch}.embedding_length", 896))
     num_heads = int(get_field_val(reader, f"{arch}.attention.head_count", 14))
@@ -47,28 +48,45 @@ def parse_model_config(reader: gguf.GGUFReader) -> ModelConfig:
     intermediate_size = int(get_field_val(reader, f"{arch}.feed_forward_length", 4864))
     num_layers = int(get_field_val(reader, f"{arch}.block_count", 24))
 
-    # Calculate or get head_dim
-    head_dim = hidden_size // num_heads
-
-    # Norm epsilon
+    head_dim = int(get_field_val(reader, f"{arch}.attention.key_length", hidden_size // num_heads))
     rms_eps = float(get_field_val(reader, f"{arch}.attention.layer_norm_rms_epsilon", 1e-6))
-
-    # RoPE freq base
-    rope_base = float(get_field_val(reader, f"{arch}.rope.freq_base", 1000000.0))
-
-    # Context length
+    rope_base = float(
+        get_field_val(
+            reader,
+            f"{arch}.rope.freq_base",
+            500000.0 if arch == "llama" else 1000000.0,
+        )
+    )
+    rope_type = 0 if arch == "llama" else 2
     ctx_len = int(get_field_val(reader, f"{arch}.context_length", 32768))
 
-    # Check for QKV bias by checking if blk.0.attn_q.bias is in tensors
-    tensor_names = {t.name for t in reader.tensors}
-    has_qkv_bias = "blk.0.attn_q.bias" in tensor_names
+    tensor_map = {t.name: t for t in reader.tensors}
+    has_qkv_bias = "blk.0.attn_q.bias" in tensor_map
 
-    # Vocab size from token_embd.weight shape
+    rope_freq_factors: list[float] | None = None
+    if "rope_freqs.weight" in tensor_map:
+        rope_freq_factors = [
+            float(x) for x in load_tensor_data(tensor_map["rope_freqs.weight"]).tolist()
+        ]
+    elif str(get_field_val(reader, f"{arch}.rope.scaling.type", "")).lower() == "llama3":
+        from engine.python.giggle_engine import compute_llama3_rope_factors
+
+        factor = float(get_field_val(reader, f"{arch}.rope.scaling.factor", 8.0))
+        orig_ctx = int(get_field_val(reader, f"{arch}.rope.scaling.original_context_length", 8192))
+        rope_freq_factors = [
+            float(x)
+            for x in compute_llama3_rope_factors(
+                head_dim=head_dim,
+                rope_base=rope_base,
+                factor=factor,
+                old_context_len=orig_ctx,
+            ).tolist()
+        ]
+
     vocab_size = 151936
-    for t in reader.tensors:
-        if t.name == "token_embd.weight":
-            vocab_size = int(t.shape[1] if len(t.shape) > 1 else t.shape[0])
-            break
+    if "token_embd.weight" in tensor_map:
+        t = tensor_map["token_embd.weight"]
+        vocab_size = int(t.shape[1] if len(t.shape) > 1 else t.shape[0])
 
     return ModelConfig(
         architecture=arch,
@@ -83,6 +101,8 @@ def parse_model_config(reader: gguf.GGUFReader) -> ModelConfig:
         rope_freq_base=rope_base,
         max_position_embeddings=ctx_len,
         has_qkv_bias=has_qkv_bias,
+        rope_type=rope_type,
+        rope_freq_factors=rope_freq_factors,
     )
 
 
@@ -127,20 +147,51 @@ def load_reference_model(
     if limit_layers is not None:
         config.num_hidden_layers = min(config.num_hidden_layers, limit_layers)
 
-    # Instantiate on meta device first so we never allocate full FP32 weights in host RAM
+    # Instantiate on meta device first so we never allocate full FP32 weights in host RAM or VRAM
     with torch.device("meta"):
         model = ReferenceCausalLM(config)
-    model = model.to_empty(device=device).to(dtype=dtype)
+    model = model.to(dtype=dtype).to_empty(device=device)
     for layer in model.layers:
         layer.attn.rotary_emb.reset_parameters(device=device)
 
     # Index tensors by name
     tensor_map = {t.name: t for t in reader.tensors}
 
+    def _release_host_memory() -> None:
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except OSError:
+            pass
+
+    def _dequant_chunk(raw_data: Any, tensor_type: int, target_dtype: torch.dtype) -> torch.Tensor:
+        if tensor_type == 0:
+            arr = raw_data.astype("float32")
+        elif tensor_type == 1:
+            arr = raw_data.astype("float16") if target_dtype == torch.float16 else raw_data.astype("float32")
+        else:
+            arr = gguf.quants.dequantize(raw_data, tensor_type)
+            arr = arr.astype("float16" if target_dtype == torch.float16 else "float32", copy=False)
+        return torch.from_numpy(arr).to(dtype=target_dtype)
+
     def _copy_tensor(dst: torch.Tensor, t_map: dict[str, gguf.ReaderTensor], key: str) -> None:
-        t = load_tensor_data(t_map[key]).to(dtype=dtype)
-        dst.data.copy_(t.to(device=device), non_blocking=False)
-        del t
+        tensor = t_map[key]
+        chunk_rows = 8192
+        if (
+            tensor.data.ndim == 2
+            and dst.ndim == 2
+            and tensor.data.shape[0] == dst.shape[0]
+            and dst.shape[0] > chunk_rows
+        ):
+            total_rows = dst.shape[0]
+            for r0 in range(0, total_rows, chunk_rows):
+                r1 = min(r0 + chunk_rows, total_rows)
+                t_chunk = _dequant_chunk(tensor.data[r0:r1], tensor.tensor_type, dtype)
+                dst.data[r0:r1].copy_(t_chunk, non_blocking=False)
+                del t_chunk
+        else:
+            t = _dequant_chunk(tensor.data, tensor.tensor_type, dtype)
+            dst.data.copy_(t, non_blocking=False)
+            del t
 
     # Load Embeddings
     if "token_embd.weight" in tensor_map:
@@ -215,5 +266,6 @@ def load_reference_model(
 
     del tensor_map, reader
     gc.collect()
+    _release_host_memory()
     model.eval()
     return model, config

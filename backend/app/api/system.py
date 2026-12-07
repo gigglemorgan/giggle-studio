@@ -113,6 +113,57 @@ async def run_doctor_diagnostics() -> dict[str, Any]:
         }
     )
 
+    # 3b. Giggle Engine build & backend isolation check
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+    engine_so = os.path.join(project_root, "engine", "build", "libgiggle_engine.so")
+    has_engine_so = os.path.exists(engine_so)
+    isolation_cmd = [
+        sys.executable,
+        "-c",
+        (
+            "import sys; from pathlib import Path; "
+            "from app.inference.giggle_backend import GiggleBackend; "
+            "assert not any('llama' in m.lower() for m in sys.modules); "
+            "maps = Path('/proc/self/maps').read_text(errors='ignore').lower(); "
+            "assert 'libllama' not in maps and 'llama_cpp' not in maps"
+        ),
+    ]
+    isolation_ok = False
+    isolation_detail = "libgiggle_engine.so bulunamadı"
+    if has_engine_so:
+        try:
+            env = os.environ.copy()
+            backend_dir = os.path.join(project_root, "backend")
+            env["PYTHONPATH"] = f"{backend_dir}:{project_root}:{env.get('PYTHONPATH', '')}"
+            proc = subprocess.run(
+                isolation_cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            isolation_ok = proc.returncode == 0
+            isolation_detail = (
+                "İzole (libgiggle_engine.so hazır, sys.modules & /proc/maps temiz)"
+                if isolation_ok
+                else f"İzolasyon hatası: {proc.stderr.strip()[:120]}"
+            )
+        except Exception as e:
+            isolation_detail = f"Kontrol hatası: {e}"
+
+    checks.append(
+        {
+            "name": "Giggle Engine İzolasyonu (Deneysel)",
+            "target": "libgiggle_engine.so + sıfır llama.cpp yüklemesi",
+            "measured": isolation_detail,
+            "status": "pass" if (has_engine_so and isolation_ok) else "warn",
+            "fix": None
+            if (has_engine_so and isolation_ok)
+            else "engine/ modülünü CMake ile derleyin ve GiggleBackend'in llama_cpp içermediğini doğrulayın.",
+        }
+    )
+
     # 4. Memory & VRAM Margin
     metrics = HardwareDetector.get_all_metrics()
     ram_mb = metrics["system"]["ram_total_mb"]

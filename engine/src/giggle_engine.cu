@@ -9,7 +9,7 @@
 // Kernel declarations
 extern "C" {
 void launch_rmsnorm_fp16(const half* input, const half* weight, half* output, int batch_size, int hidden_size, float eps, cudaStream_t stream);
-void launch_rope(half* q, half* k, const half* v, half* k_cache, half* v_cache, int pos, int num_q_heads, int num_kv_heads, int head_dim, float freq_base, cudaStream_t stream);
+void launch_rope_ex(half* q, half* k, const half* v, half* k_cache, half* v_cache, int pos, int num_q_heads, int num_kv_heads, int head_dim, float freq_base, int rope_type, const float* freq_factors, cudaStream_t stream);
 void launch_swiglu(const half* gate, const half* up, half* output, int total_elements, cudaStream_t stream);
 
 void launch_gemv_f16(const half* W, const half* x, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
@@ -25,6 +25,7 @@ void launch_gemv_q4_k(const void* W_blocks, const half* x, const half* bias, con
 void launch_gemv_q4_k_f32(const void* W_blocks, const half* x, float* y, int M, int K, cudaStream_t stream);
 
 void launch_gemv_q6_k(const void* W_blocks, const half* x, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
+void launch_gemv_q6_k_f32(const void* W_blocks, const half* x, float* y, int M, int K, cudaStream_t stream);
 
 void launch_decode_attention(const half* q, const half* k_cache, const half* v_cache, half* out, int cur_seq_len, int num_q_heads, int num_kv_heads, int head_dim, int max_ctx, cudaStream_t stream);
 int launch_greedy_sample(const float* d_logits, int* d_out_token, int vocab_size, cudaStream_t stream);
@@ -32,7 +33,7 @@ int launch_greedy_sample(const float* d_logits, int* d_out_token, int vocab_size
 
 struct TensorWeight {
     void* d_ptr = nullptr;
-    int32_t type = 1; // 1 = F16, 6 = Q4_K, 8 = Q8_0, 14 = Q6_K
+    int32_t type = 1; // 1 = F16, 6 = Q5_0, 8 = Q8_0, 12 = Q4_K, 14 = Q6_K
     int32_t M = 0;
     int32_t K = 0;
     size_t bytes = 0;
@@ -78,6 +79,7 @@ struct GiggleModel {
     // Weights
     half* d_token_embd = nullptr;
     half* d_output_norm = nullptr;
+    float* d_rope_freqs = nullptr;
     TensorWeight output_weight;
     std::vector<LayerWeights> layers;
 
@@ -105,7 +107,7 @@ static void dispatch_gemv(
     } else if (w.type == 14) { // Q6_K
         launch_gemv_q6_k(w.d_ptr, x, bias, residual, y, w.M, w.K, stream);
     } else {
-        launch_gemv_f16((const half*)w.d_ptr, x, bias, residual, y, w.M, w.K, stream);
+        fprintf(stderr, "[giggle-engine] Unsupported tensor type %d in dispatch_gemv\n", w.type);
     }
 }
 
@@ -124,8 +126,10 @@ static void dispatch_gemv_f32(
         launch_gemv_q8_0_f32(w.d_ptr, x, y, w.M, w.K, stream);
     } else if (w.type == 12) {
         launch_gemv_q4_k_f32(w.d_ptr, x, y, w.M, w.K, stream);
+    } else if (w.type == 14) {
+        launch_gemv_q6_k_f32(w.d_ptr, x, y, w.M, w.K, stream);
     } else {
-        launch_gemv_f16_f32((const half*)w.d_ptr, x, y, w.M, w.K, stream);
+        fprintf(stderr, "[giggle-engine] Unsupported LM head tensor type %d in dispatch_gemv_f32\n", w.type);
     }
 }
 
@@ -164,16 +168,16 @@ giggle_model_handle_t giggle_create_model(
     model->total_vram += 2 * kv_size;
 
     // 2. Allocate Activation Buffers (reused across all layers)
-    CUDA_CHECK(cudaMalloc(&model->d_act_x, hidden * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_norm, hidden * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_q, num_q_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_k, num_kv_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_v, num_kv_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_attn_out, hidden * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_gate, inter * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_up, inter * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_mlp_out, hidden * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_logits, model->config.vocab_size * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_x, (size_t)hidden * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_norm, (size_t)hidden * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_q, (size_t)num_q_heads * head_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_k, (size_t)num_kv_heads * head_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_v, (size_t)num_kv_heads * head_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_attn_out, (size_t)num_q_heads * head_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_gate, (size_t)inter * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_up, (size_t)inter * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_act_mlp_out, (size_t)inter * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&model->d_logits, (size_t)model->config.vocab_size * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&model->d_sample_out, sizeof(int)));
 
     model->allocated_ptrs.push_back(model->d_act_x);
@@ -188,8 +192,8 @@ giggle_model_handle_t giggle_create_model(
     model->allocated_ptrs.push_back(model->d_logits);
     model->allocated_ptrs.push_back(model->d_sample_out);
 
-    size_t act_vram = (hidden * 3 + num_q_heads * head_dim + num_kv_heads * head_dim * 2 + inter * 2) * sizeof(half)
-                    + model->config.vocab_size * sizeof(float) + sizeof(int);
+    size_t act_vram = ((size_t)hidden * 2 + (size_t)num_q_heads * head_dim * 2 + (size_t)num_kv_heads * head_dim * 2 + (size_t)inter * 3) * sizeof(half)
+                    + (size_t)model->config.vocab_size * sizeof(float) + sizeof(int);
     model->total_vram += act_vram;
 
     // 3. Initialize layers
@@ -267,6 +271,13 @@ bool giggle_set_tensor(
     if (name == "output_norm.weight") {
         model->d_output_norm = (half*)upload_tensor_to_device(
             model, tensor_type, host_data, data_bytes, num_elements, true
+        );
+        return true;
+    }
+    if (name == "rope_freqs.weight") {
+        // Keep FP32 frequency divisors for Llama-3 RoPE scaling
+        model->d_rope_freqs = (float*)upload_tensor_to_device(
+            model, tensor_type, host_data, data_bytes, num_elements, false
         );
         return true;
     }
@@ -434,18 +445,34 @@ size_t giggle_get_vram_usage(giggle_model_handle_t handle) {
     return model->total_vram;
 }
 
+bool giggle_get_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes) {
+    if (!out_free_bytes || !out_total_bytes) return false;
+    cudaError_t err = cudaMemGetInfo(out_free_bytes, out_total_bytes);
+    return err == cudaSuccess;
+}
+
+int32_t giggle_prefill_sample(
+    giggle_model_handle_t handle,
+    const int32_t* tokens,
+    int32_t n_tokens,
+    float* out_logits
+) {
+    if (!handle || !tokens || n_tokens <= 0) return -1;
+
+    int32_t next_tok = 0;
+    for (int t = 0; t < n_tokens; ++t) {
+        next_tok = giggle_decode_step(handle, tokens[t], t, (t == n_tokens - 1) ? out_logits : nullptr);
+    }
+    return next_tok;
+}
+
 bool giggle_prefill(
     giggle_model_handle_t handle,
     const int32_t* tokens,
     int32_t n_tokens,
     float* out_logits
 ) {
-    if (!handle || !tokens || n_tokens <= 0) return false;
-
-    for (int t = 0; t < n_tokens; ++t) {
-        giggle_decode_step(handle, tokens[t], t, (t == n_tokens - 1) ? out_logits : nullptr);
-    }
-    return true;
+    return giggle_prefill_sample(handle, tokens, n_tokens, out_logits) >= 0;
 }
 
 int32_t giggle_decode_step(
@@ -465,6 +492,7 @@ int32_t giggle_decode_step(
     int head_dim = model->config.head_dim;
     float eps = model->config.rms_norm_eps;
     float rope_base = model->config.rope_freq_base;
+    int rope_type = model->config.rope_type;
     cudaStream_t st = model->stream;
 
     // 1. Embedding lookup: x_0 = token_embd[token_id]
@@ -499,7 +527,7 @@ int32_t giggle_decode_step(
         half* layer_k_cache = model->d_kv_k + (size_t)l * max_ctx * num_kv_heads * head_dim;
         half* layer_v_cache = model->d_kv_v + (size_t)l * max_ctx * num_kv_heads * head_dim;
 
-        launch_rope(
+        launch_rope_ex(
             model->d_act_q,
             model->d_act_k,
             model->d_act_v,
@@ -510,6 +538,8 @@ int32_t giggle_decode_step(
             num_kv_heads,
             head_dim,
             rope_base,
+            rope_type,
+            model->d_rope_freqs,
             st
         );
 

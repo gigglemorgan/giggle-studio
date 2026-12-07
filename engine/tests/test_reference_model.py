@@ -61,6 +61,24 @@ def test_rotary_embedding_norm_preservation() -> None:
     assert torch.allclose(norm_before, norm_after, atol=1e-5)
 
 
+def test_rotary_embedding_norm_layout_and_freq_factors() -> None:
+    """NORM RoPE layout (Llama) with custom freq_factors must preserve L2 norm and differ from NEOX."""
+    dim = 32
+    factors = [1.0 + 0.5 * i for i in range(dim // 2)]
+    rope_norm = RotaryEmbedding(
+        dim=dim, freq_base=500000.0, rope_type=0, freq_factors=factors
+    )
+    rope_neox = RotaryEmbedding(
+        dim=dim, freq_base=500000.0, rope_type=2, freq_factors=factors
+    )
+    x = torch.randn(1, 2, 6, dim)
+
+    y_norm = rope_norm(x, pos_offset=3)
+    y_neox = rope_neox(x, pos_offset=3)
+    assert torch.allclose(torch.norm(x, p=2, dim=-1), torch.norm(y_norm, p=2, dim=-1), atol=1e-5)
+    assert not torch.allclose(y_norm, y_neox, atol=1e-3)
+
+
 def test_repeat_kv() -> None:
     batch, n_kv, seq_len, head_dim = 2, 2, 4, 32
     x = torch.randn(batch, n_kv, seq_len, head_dim)

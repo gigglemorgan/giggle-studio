@@ -29,6 +29,8 @@ class ModelConfig:
     rope_freq_base: float = 1000000.0
     max_position_embeddings: int = 32768
     has_qkv_bias: bool = True  # True for Qwen2, False for Llama 3
+    rope_type: int = 2  # 0 = NORM (interleaved pairs, Llama), 2 = NEOX (split-half, Qwen2)
+    rope_freq_factors: list[float] | None = None
 
     @property
     def num_queries_per_kv(self) -> int:
@@ -60,21 +62,30 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 class RotaryEmbedding(nn.Module):
-    """Rotary Positional Embeddings (RoPE) matching Qwen2 and Llama 3."""
+    """Rotary Positional Embeddings (RoPE) supporting NEOX (Qwen2) and NORM (Llama) layouts."""
 
-    def __init__(self, dim: int, max_seq_len: int = 32768, freq_base: float = 10000.0) -> None:
+    def __init__(
+        self,
+        dim: int,
+        max_seq_len: int = 32768,
+        freq_base: float = 10000.0,
+        rope_type: int = 2,
+        freq_factors: list[float] | None = None,
+    ) -> None:
         super().__init__()
         self.dim = dim
         self.max_seq_len = max_seq_len
         self.freq_base = freq_base
-
-        dim_indices = torch.arange(0, dim, 2, dtype=torch.float32)
-        inv_freq = 1.0 / (freq_base ** (dim_indices / dim))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.rope_type = rope_type
+        self.freq_factors_list = freq_factors
+        self.reset_parameters()
 
     def reset_parameters(self, device: torch.device | str | None = None) -> None:
         dim_indices = torch.arange(0, self.dim, 2, dtype=torch.float32, device=device)
         inv_freq = 1.0 / (self.freq_base ** (dim_indices / self.dim))
+        if self.freq_factors_list is not None and len(self.freq_factors_list) == self.dim // 2:
+            factors = torch.tensor(self.freq_factors_list, dtype=torch.float32, device=device)
+            inv_freq = inv_freq / factors
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def forward(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
@@ -86,13 +97,23 @@ class RotaryEmbedding(nn.Module):
         )
         inv_freq = self.inv_freq.to(device)
 
-        # angles shape: [seq_len, dim // 2]
         angles = torch.outer(positions, inv_freq)
-        emb = torch.cat((angles, angles), dim=-1)
-        cos = emb.cos().unsqueeze(0).unsqueeze(0)  # [1, 1, seq_len, head_dim]
-        sin = emb.sin().unsqueeze(0).unsqueeze(0)
-
         x_f32 = x.float()
+        if self.rope_type == 0:
+            # NORM layout: interleaved consecutive pairs (2i, 2i+1)
+            cos = angles.cos().unsqueeze(0).unsqueeze(0)  # [1, 1, seq_len, dim/2]
+            sin = angles.sin().unsqueeze(0).unsqueeze(0)
+            x_even = x_f32[..., 0::2]
+            x_odd = x_f32[..., 1::2]
+            out = torch.empty_like(x_f32)
+            out[..., 0::2] = x_even * cos - x_odd * sin
+            out[..., 1::2] = x_even * sin + x_odd * cos
+            return out.to(x.dtype)
+
+        # NEOX layout: split-half pairs (i, i + head_dim/2)
+        emb = torch.cat((angles, angles), dim=-1)
+        cos = emb.cos().unsqueeze(0).unsqueeze(0)
+        sin = emb.sin().unsqueeze(0).unsqueeze(0)
         return ((x_f32 * cos) + (rotate_half(x_f32) * sin)).to(x.dtype)
 
 
@@ -129,6 +150,8 @@ class CausalSelfAttention(nn.Module):
             dim=self.head_dim,
             max_seq_len=config.max_position_embeddings,
             freq_base=config.rope_freq_base,
+            rope_type=config.rope_type,
+            freq_factors=config.rope_freq_factors,
         )
 
     def forward(

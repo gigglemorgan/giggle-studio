@@ -6,6 +6,8 @@ Provides direct access to Giggle Engine CUDA C++ inference engine.
 from __future__ import annotations
 
 import ctypes
+import logging
+import math
 from ctypes import (
     POINTER,
     Structure,
@@ -18,14 +20,18 @@ from ctypes import (
     c_size_t,
     c_void_p,
 )
-import logging
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import gguf
+import numpy as np
 
 logger = logging.getLogger("giggle_engine")
+
+ROPE_TYPE_NORM = 0
+ROPE_TYPE_NEOX = 2
+
+SUPPORTED_ARCHITECTURES = frozenset({"qwen2", "llama"})
 
 # Locate libgiggle_engine.so
 LIB_PATHS = [
@@ -33,7 +39,7 @@ LIB_PATHS = [
     Path(__file__).resolve().parent.parent / "lib" / "libgiggle_engine.so",
 ]
 
-_lib = None
+_lib: ctypes.CDLL | None = None
 for p in LIB_PATHS:
     if p.is_file():
         try:
@@ -41,6 +47,12 @@ for p in LIB_PATHS:
             break
         except Exception as e:
             logger.warning("Failed to load libgiggle_engine from %s: %s", p, e)
+
+
+def _require_lib() -> ctypes.CDLL:
+    if _lib is None:
+        raise RuntimeError("libgiggle_engine.so not found or failed to load. Run CMake build first.")
+    return _lib
 
 
 class GiggleConfig(Structure):
@@ -58,6 +70,8 @@ class GiggleConfig(Structure):
         ("max_seq_len", c_int32),
         ("has_qkv_bias", c_bool),
         ("quant_type", c_char * 16),
+        ("rope_type", c_int32),
+        ("rope_freq_scale", c_float),
     ]
 
     def to_dict(self) -> dict[str, Any]:
@@ -75,6 +89,8 @@ class GiggleConfig(Structure):
             "max_seq_len": self.max_seq_len,
             "has_qkv_bias": self.has_qkv_bias,
             "quant_type": self.quant_type.decode("utf-8"),
+            "rope_type": self.rope_type,
+            "rope_freq_scale": self.rope_freq_scale,
         }
 
 
@@ -113,6 +129,14 @@ if _lib is not None:
     ]
     _lib.giggle_prefill.restype = c_bool
 
+    _lib.giggle_prefill_sample.argtypes = [
+        c_void_p,
+        POINTER(c_int32),
+        c_int32,
+        POINTER(c_float),
+    ]
+    _lib.giggle_prefill_sample.restype = c_int32
+
     _lib.giggle_decode_step.argtypes = [
         c_void_p,
         c_int32,
@@ -123,6 +147,20 @@ if _lib is not None:
 
     _lib.giggle_get_vram_usage.argtypes = [c_void_p]
     _lib.giggle_get_vram_usage.restype = c_size_t
+
+    _lib.giggle_get_cuda_mem_info.argtypes = [POINTER(c_size_t), POINTER(c_size_t)]
+    _lib.giggle_get_cuda_mem_info.restype = c_bool
+
+
+def cuda_mem_get_info() -> tuple[int, int]:
+    """Return (free_bytes, total_bytes) from cudaMemGetInfo."""
+    if _lib is None:
+        raise RuntimeError("libgiggle_engine.so is not loaded")
+    free_b = c_size_t()
+    total_b = c_size_t()
+    if not _lib.giggle_get_cuda_mem_info(ctypes.byref(free_b), ctypes.byref(total_b)):
+        raise RuntimeError("cudaMemGetInfo failed")
+    return int(free_b.value), int(total_b.value)
 
 
 def _get_field(reader: gguf.GGUFReader, key: str, default: Any = None) -> Any:
@@ -142,6 +180,37 @@ def _get_field(reader: gguf.GGUFReader, key: str, default: Any = None) -> Any:
     return val
 
 
+def compute_llama3_rope_factors(
+    head_dim: int,
+    rope_base: float,
+    factor: float = 8.0,
+    low_freq_factor: float = 1.0,
+    high_freq_factor: float = 4.0,
+    old_context_len: int = 8192,
+) -> np.ndarray:
+    """Compute per-frequency divisor factors matching Llama 3.1 RoPE scaling."""
+    half_dim = head_dim // 2
+    factors = np.ones(half_dim, dtype=np.float32)
+    low_wavelen = old_context_len / low_freq_factor
+    high_wavelen = old_context_len / high_freq_factor
+    for i in range(half_dim):
+        inv_freq = 1.0 / (rope_base ** ((2.0 * i) / head_dim))
+        wavelen = 2.0 * math.pi / inv_freq
+        if wavelen < high_wavelen:
+            factors[i] = 1.0
+        elif wavelen > low_wavelen:
+            factors[i] = factor
+        else:
+            smooth = (old_context_len / wavelen - low_freq_factor) / (
+                high_freq_factor - low_freq_factor
+            )
+            # inv_freq_scaled = (1 - smooth) * inv_freq / factor + smooth * inv_freq
+            # divisor = inv_freq / inv_freq_scaled
+            ratio = (1.0 - smooth) / factor + smooth
+            factors[i] = 1.0 / ratio
+    return factors
+
+
 class GiggleEngine:
     """High-level Python wrapper for Giggle Engine inference."""
 
@@ -152,10 +221,8 @@ class GiggleEngine:
         max_seq_len: int = 2048,
         limit_layers: int | None = None,
     ) -> None:
-        if _lib is None:
-            raise RuntimeError(
-                "libgiggle_engine.so not found or failed to load. Run CMake build first."
-            )
+        self._lib = _require_lib()
+        self._handle: Any = None
 
         self.model_path = Path(model_path)
         if not self.model_path.is_file():
@@ -164,28 +231,40 @@ class GiggleEngine:
         self.precision = precision.lower()
         self.max_seq_len = max_seq_len
 
-        # Parse GGUF metadata
         reader = gguf.GGUFReader(str(self.model_path))
-        arch = _get_field(reader, "general.architecture", "qwen2")
+        arch = str(_get_field(reader, "general.architecture", "qwen2")).lower()
+        if arch not in SUPPORTED_ARCHITECTURES:
+            raise RuntimeError(
+                f"Desteklenmeyen model mimarisi: '{arch}'. "
+                "giggle-engine şu anda yalnızca qwen2 ve llama mimarilerini destekliyor; "
+                "lütfen model yükleme penceresinden llama.cpp backend'ini manuel seçin."
+            )
 
         hidden_size = int(_get_field(reader, f"{arch}.embedding_length", 896))
         num_heads = int(_get_field(reader, f"{arch}.attention.head_count", 14))
         num_kv_heads = int(_get_field(reader, f"{arch}.attention.head_count_kv", num_heads))
         intermediate_size = int(_get_field(reader, f"{arch}.feed_forward_length", 4864))
         num_layers = int(_get_field(reader, f"{arch}.block_count", 24))
-        head_dim = hidden_size // num_heads
+        head_dim = int(
+            _get_field(reader, f"{arch}.attention.key_length", hidden_size // num_heads)
+        )
 
         rms_eps = float(_get_field(reader, f"{arch}.attention.layer_norm_rms_epsilon", 1e-6))
-        rope_base = float(_get_field(reader, f"{arch}.rope.freq_base", 1000000.0))
+        rope_base = float(
+            _get_field(
+                reader,
+                f"{arch}.rope.freq_base",
+                500000.0 if arch == "llama" else 1000000.0,
+            )
+        )
+        rope_type = ROPE_TYPE_NORM if arch == "llama" else ROPE_TYPE_NEOX
 
         if limit_layers is not None:
             num_layers = min(num_layers, limit_layers)
 
-        # Check for QKV bias
         tensor_names = {t.name for t in reader.tensors}
         has_qkv_bias = "blk.0.attn_q.bias" in tensor_names
 
-        # Vocab size
         vocab_size = 151936
         for t in reader.tensors:
             if t.name == "token_embd.weight":
@@ -193,7 +272,7 @@ class GiggleEngine:
                 break
 
         cfg = GiggleConfig()
-        cfg.architecture = arch.encode("utf-8")
+        cfg.architecture = arch.encode("utf-8")[:31]
         cfg.hidden_size = hidden_size
         cfg.intermediate_size = intermediate_size
         cfg.num_attention_heads = num_heads
@@ -205,59 +284,87 @@ class GiggleEngine:
         cfg.rope_freq_base = rope_base
         cfg.max_seq_len = max_seq_len
         cfg.has_qkv_bias = has_qkv_bias
-        cfg.quant_type = precision.upper().encode("utf-8")
+        cfg.quant_type = precision.upper().encode("utf-8")[:15]
+        cfg.rope_type = rope_type
+        cfg.rope_freq_scale = 1.0
 
-        self._handle = _lib.giggle_create_model(ctypes.byref(cfg), max_seq_len)
+        self._handle = self._lib.giggle_create_model(ctypes.byref(cfg), max_seq_len)
         if not self._handle:
             raise RuntimeError(f"Failed to create model in Giggle Engine: {self.model_path}")
 
         self.config = cfg.to_dict()
+        self._load_tensors(reader, num_layers, arch, head_dim, rope_base)
 
-        # Load tensors into device memory pool
-        self._load_tensors(reader, num_layers)
-
-        # Finalize setup
-        ok = _lib.giggle_finalize_model(self._handle)
+        ok = self._lib.giggle_finalize_model(self._handle)
         if not ok:
             raise RuntimeError("Failed to finalize Giggle Engine model setup")
 
-    def _load_tensors(self, reader: gguf.GGUFReader, num_layers: int) -> None:
-        """Upload all model tensors to the unified GPU pool."""
-        keep_data_alive = []
+    def _load_tensors(
+        self,
+        reader: gguf.GGUFReader,
+        num_layers: int,
+        arch: str,
+        head_dim: int,
+        rope_base: float,
+    ) -> None:
+        """Upload model tensors to the GPU pool one by one without holding host copies."""
+        has_rope_freqs = False
 
         for t in reader.tensors:
             name = t.name
 
-            # Skip tensors from layers beyond limit_layers
             if name.startswith("blk."):
                 parts = name.split(".")
-                if len(parts) > 1 and parts[1].isdigit():
-                    l_idx = int(parts[1])
-                    if l_idx >= num_layers:
-                        continue
+                if len(parts) > 1 and parts[1].isdigit() and int(parts[1]) >= num_layers:
+                    continue
 
             t_type = int(t.tensor_type)
             shape = list(t.shape)
             shape_arr = (c_int64 * len(shape))(*shape)
 
+            if name == "rope_freqs.weight":
+                has_rope_freqs = True
+                arr_f32 = np.ascontiguousarray(
+                    gguf.quants.dequantize(t.data, t.tensor_type).astype(np.float32)
+                    if t_type != 0
+                    else t.data.astype(np.float32)
+                )
+                self._lib.giggle_set_tensor(
+                    self._handle,
+                    name.encode("utf-8"),
+                    c_int32(0),
+                    c_void_p(arr_f32.ctypes.data),
+                    c_size_t(arr_f32.nbytes),
+                    shape_arr,
+                    c_int32(len(shape)),
+                )
+                del arr_f32
+                continue
+
             if self.precision == "f16":
-                # Dequantize everything to float16
-                if t_type == 0:  # F32
+                if t_type == 0:
                     data_f16 = np.ascontiguousarray(t.data.astype(np.float16))
-                elif t_type == 1:  # F16
+                elif t_type == 1:
                     data_f16 = np.ascontiguousarray(t.data)
                 else:
                     deq = gguf.quants.dequantize(t.data, t.tensor_type)
                     data_f16 = np.ascontiguousarray(deq.astype(np.float16))
 
-                keep_data_alive.append(data_f16)
                 data_ptr = data_f16.ctypes.data
                 data_bytes = data_f16.nbytes
-                actual_type = 1  # F16
+                actual_type = 1
+                self._lib.giggle_set_tensor(
+                    self._handle,
+                    name.encode("utf-8"),
+                    c_int32(actual_type),
+                    c_void_p(data_ptr),
+                    c_size_t(data_bytes),
+                    shape_arr,
+                    c_int32(len(shape)),
+                )
+                del data_f16
             else:
-                # Native quantization mode (Q4_K, Q8_0, Q6_K, etc.)
                 if name == "token_embd.weight" or t_type in (0, 1):
-                    # Keep embeddings, norms and biases in FP16 for zero-overhead
                     if t_type == 0:
                         data_f16 = np.ascontiguousarray(t.data.astype(np.float16))
                     elif t_type == 1:
@@ -265,54 +372,85 @@ class GiggleEngine:
                     else:
                         deq = gguf.quants.dequantize(t.data, t.tensor_type)
                         data_f16 = np.ascontiguousarray(deq.astype(np.float16))
-                    keep_data_alive.append(data_f16)
-                    data_ptr = data_f16.ctypes.data
-                    data_bytes = data_f16.nbytes
-                    actual_type = 1
+
+                    self._lib.giggle_set_tensor(
+                        self._handle,
+                        name.encode("utf-8"),
+                        c_int32(1),
+                        c_void_p(data_f16.ctypes.data),
+                        c_size_t(data_f16.nbytes),
+                        shape_arr,
+                        c_int32(len(shape)),
+                    )
+                    del data_f16
                 elif t_type in (6, 8, 12, 14):
-                    # Native supported types: Q5_0 (6), Q8_0 (8), Q4_K (12), Q6_K (14)
                     raw_data = np.ascontiguousarray(t.data)
-                    keep_data_alive.append(raw_data)
-                    data_ptr = raw_data.ctypes.data
-                    data_bytes = raw_data.nbytes
-                    actual_type = t_type
+                    self._lib.giggle_set_tensor(
+                        self._handle,
+                        name.encode("utf-8"),
+                        c_int32(t_type),
+                        c_void_p(raw_data.ctypes.data),
+                        c_size_t(raw_data.nbytes),
+                        shape_arr,
+                        c_int32(len(shape)),
+                    )
+                    del raw_data
                 else:
-                    # Fallback dequantize unsupported quant types (e.g. Q5_K) to FP16
                     deq = gguf.quants.dequantize(t.data, t.tensor_type)
                     data_f16 = np.ascontiguousarray(deq.astype(np.float16))
-                    keep_data_alive.append(data_f16)
-                    data_ptr = data_f16.ctypes.data
-                    data_bytes = data_f16.nbytes
-                    actual_type = 1
+                    self._lib.giggle_set_tensor(
+                        self._handle,
+                        name.encode("utf-8"),
+                        c_int32(1),
+                        c_void_p(data_f16.ctypes.data),
+                        c_size_t(data_f16.nbytes),
+                        shape_arr,
+                        c_int32(len(shape)),
+                    )
+                    del data_f16
 
-            _lib.giggle_set_tensor(
-                self._handle,
-                name.encode("utf-8"),
-                c_int32(actual_type),
-                c_void_p(data_ptr),
-                c_size_t(data_bytes),
-                shape_arr,
-                c_int32(len(shape)),
-            )
+        if not has_rope_freqs:
+            scaling_type = str(_get_field(reader, f"{arch}.rope.scaling.type", "")).lower()
+            if scaling_type == "llama3":
+                factor = float(_get_field(reader, f"{arch}.rope.scaling.factor", 8.0))
+                orig_ctx = int(
+                    _get_field(reader, f"{arch}.rope.scaling.original_context_length", 8192)
+                )
+                factors = compute_llama3_rope_factors(
+                    head_dim=head_dim,
+                    rope_base=rope_base,
+                    factor=factor,
+                    old_context_len=orig_ctx,
+                )
+                shape_arr = (c_int64 * 1)(len(factors))
+                self._lib.giggle_set_tensor(
+                    self._handle,
+                    b"rope_freqs.weight",
+                    c_int32(0),
+                    c_void_p(factors.ctypes.data),
+                    c_size_t(factors.nbytes),
+                    shape_arr,
+                    c_int32(1),
+                )
 
     def __del__(self) -> None:
         self.close()
 
     def close(self) -> None:
-        if hasattr(self, "_handle") and self._handle:
-            _lib.giggle_free_model(self._handle)
+        if getattr(self, "_handle", None) and getattr(self, "_lib", None):
+            self._lib.giggle_free_model(self._handle)
             self._handle = None
 
     @property
     def vram_usage_bytes(self) -> int:
         if not self._handle:
             return 0
-        return int(_lib.giggle_get_vram_usage(self._handle))
+        return int(self._lib.giggle_get_vram_usage(self._handle))
 
     def reset_kv_cache(self) -> None:
         if not self._handle:
             raise RuntimeError("Model is closed")
-        _lib.giggle_reset_kv_cache(self._handle)
+        self._lib.giggle_reset_kv_cache(self._handle)
 
     def prefill(self, tokens: list[int], return_logits: bool = False) -> np.ndarray | None:
         if not self._handle:
@@ -324,10 +462,30 @@ class GiggleEngine:
             out_logits = np.zeros(self.config["vocab_size"], dtype=np.float32)
             logits_ptr = out_logits.ctypes.data_as(POINTER(c_float))
 
-        ok = _lib.giggle_prefill(self._handle, arr, len(tokens), logits_ptr)
+        ok = self._lib.giggle_prefill(self._handle, arr, len(tokens), logits_ptr)
         if not ok:
             raise RuntimeError("Prefill failed")
         return out_logits
+
+    def prefill_sample(
+        self, tokens: list[int], return_logits: bool = False
+    ) -> tuple[int, np.ndarray | None]:
+        """Prefill prompt tokens and return (first_greedy_token, optional_logits)."""
+        if not self._handle:
+            raise RuntimeError("Model is closed")
+        if not tokens:
+            raise ValueError("Cannot prefill empty token list")
+        arr = (c_int32 * len(tokens))(*tokens)
+        out_logits = None
+        logits_ptr = None
+        if return_logits:
+            out_logits = np.zeros(self.config["vocab_size"], dtype=np.float32)
+            logits_ptr = out_logits.ctypes.data_as(POINTER(c_float))
+
+        next_tok = self._lib.giggle_prefill_sample(self._handle, arr, len(tokens), logits_ptr)
+        if next_tok < 0:
+            raise RuntimeError("Prefill failed")
+        return int(next_tok), out_logits
 
     def decode_step(
         self, token_id: int, pos: int, return_logits: bool = False
@@ -341,27 +499,24 @@ class GiggleEngine:
             out_logits = np.zeros(self.config["vocab_size"], dtype=np.float32)
             logits_ptr = out_logits.ctypes.data_as(POINTER(c_float))
 
-        next_tok = _lib.giggle_decode_step(
+        next_tok = self._lib.giggle_decode_step(
             self._handle, c_int32(token_id), c_int32(pos), logits_ptr
         )
         return int(next_tok), out_logits
 
     def generate(self, prompt_tokens: list[int], max_new_tokens: int = 128) -> list[int]:
-        """Generate tokens autoregressively from a prompt."""
-        if not prompt_tokens:
+        """Generate tokens autoregressively from a prompt without duplicating the last prompt token."""
+        if not prompt_tokens or max_new_tokens <= 0:
             return []
 
         self.reset_kv_cache()
-        # Prefill prompt
-        self.prefill(prompt_tokens)
+        first_tok, _ = self.prefill_sample(prompt_tokens, return_logits=False)
+        generated = [first_tok]
 
-        # Autoregressive decode
-        generated = []
+        cur_token = first_tok
         cur_pos = len(prompt_tokens)
-        cur_token = prompt_tokens[-1]
-
-        for _ in range(max_new_tokens):
-            next_tok, _ = self.decode_step(cur_token, cur_pos - 1)
+        for _ in range(max_new_tokens - 1):
+            next_tok, _ = self.decode_step(cur_token, cur_pos)
             generated.append(next_tok)
             cur_token = next_tok
             cur_pos += 1

@@ -32,3 +32,26 @@ set_target_properties(giggle_engine PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
     POSITION_INDEPENDENT_CODE ON
 )
+
+# Optional source-built llama.cpp probe binary for parity/VRAM/benchmark comparisons
+set(LLAMACPP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../data/third_party/llama.cpp")
+set(LLAMACPP_BIN_DIR "${LLAMACPP_ROOT}/build/bin")
+if(EXISTS "${LLAMACPP_ROOT}/include/llama.h" AND EXISTS "${LLAMACPP_BIN_DIR}/libllama.so")
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(llama_probe bench/llama_probe.cpp)
+    target_include_directories(llama_probe PRIVATE
+        "${LLAMACPP_ROOT}/include"
+        "${LLAMACPP_ROOT}/ggml/include"
+    )
+    target_link_libraries(llama_probe PRIVATE
+        "${LLAMACPP_BIN_DIR}/libllama.so"
+        "${LLAMACPP_BIN_DIR}/libggml.so"
+        "${LLAMACPP_BIN_DIR}/libggml-base.so"
+        CUDA::cudart
+        pthread
+    )
+    set_target_properties(llama_probe PROPERTIES
+        BUILD_RPATH "${LLAMACPP_BIN_DIR}"
+        INSTALL_RPATH "${LLAMACPP_BIN_DIR}"
+    )
+endif()

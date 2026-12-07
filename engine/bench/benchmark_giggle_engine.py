@@ -12,12 +12,10 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
 import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -105,14 +103,13 @@ def run_benchmark(
 
     for r in range(runs):
         t0 = time.perf_counter()
-        # Prefill prompt
+        # Prefill prompt (returns first generated token from last prompt position)
         engine.reset_kv_cache()
-        engine.prefill(prompt_32, return_logits=False)
+        curr_token, _ = engine.prefill_sample(prompt_32, return_logits=False)
         t_ttft = time.perf_counter()
         ttft_ms = (t_ttft - t0) * 1000.0
 
-        # Decode tokens
-        curr_token = prompt_32[-1]
+        # Decode tokens cleanly from pos=len(prompt_32)
         start_decode_pos = len(prompt_32)
         t_dec_start = time.perf_counter()
         for step in range(gen_tokens_count):

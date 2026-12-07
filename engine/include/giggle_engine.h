@@ -8,6 +8,12 @@ extern "C" {
 #include <stdbool.h>
 #include <stddef.h>
 
+// RoPE pair layouts matching GGUF weight conventions:
+// 0 = NORM (interleaved consecutive pairs (2i, 2i+1), e.g., Llama)
+// 2 = NEOX (split-half pairs (i, i + head_dim/2), e.g., Qwen2)
+#define GIGGLE_ROPE_TYPE_NORM 0
+#define GIGGLE_ROPE_TYPE_NEOX 2
+
 typedef struct {
     char architecture[32];
     int32_t hidden_size;
@@ -21,7 +27,9 @@ typedef struct {
     float rope_freq_base;
     int32_t max_seq_len;
     bool has_qkv_bias;
-    char quant_type[16]; // "F16", "Q8_0", "Q4_K_M"
+    char quant_type[16]; // "F16", "Q8_0", "Q4_K_M", "NATIVE"
+    int32_t rope_type;   // GIGGLE_ROPE_TYPE_NORM (0) or GIGGLE_ROPE_TYPE_NEOX (2)
+    float rope_freq_scale;
 } giggle_config_t;
 
 typedef void* giggle_model_handle_t;
@@ -36,7 +44,7 @@ giggle_model_handle_t giggle_create_model(
 
 /**
  * Register a tensor weight or bias from host memory into GPU memory pool.
- * tensor_type: 0=F32, 1=F16, 6=Q4_K, 8=Q8_0, 14=Q6_K
+ * tensor_type: 0=F32, 1=F16, 6=Q5_0, 8=Q8_0, 12=Q4_K, 14=Q6_K
  */
 bool giggle_set_tensor(
     giggle_model_handle_t handle,
@@ -80,6 +88,17 @@ bool giggle_prefill(
 );
 
 /**
+ * Prefill pass returning the greedy first token sampled from the last prompt token.
+ * If out_logits is non-NULL, writes last token FP32 logits [vocab_size].
+ */
+int32_t giggle_prefill_sample(
+    giggle_model_handle_t handle,
+    const int32_t* tokens,
+    int32_t n_tokens,
+    float* out_logits
+);
+
+/**
  * Decode step: single token autoregressive step (batch=1).
  * If out_logits is non-NULL, writes output FP32 logits [vocab_size].
  * Returns predicted greedy token ID.
@@ -95,6 +114,11 @@ int32_t giggle_decode_step(
  * Get current GPU memory allocation in bytes for this model.
  */
 size_t giggle_get_vram_usage(giggle_model_handle_t handle);
+
+/**
+ * Query CUDA device free and total VRAM via cudaMemGetInfo.
+ */
+bool giggle_get_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes);
 
 #ifdef __cplusplus
 }

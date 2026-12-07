@@ -136,21 +136,15 @@ class GiggleBackend(InferenceBackend):
 
         # Prefill prompt (token-by-token until M4 batched prefill)
         self.engine.reset_kv_cache()
-        self.engine.prefill(prompt_tokens)
+        next_token, _ = self.engine.prefill_sample(prompt_tokens, return_logits=False)
         ttft = time.time() - start_time
 
-        cur_token = prompt_tokens[-1]
         cur_pos = len(prompt_tokens)
         generated_count = 0
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         for _ in range(max_tokens):
-            t0 = time.time()
-            next_token, _ = self.engine.decode_step(cur_token, cur_pos - 1)
             generated_count += 1
-            cur_token = next_token
-            cur_pos += 1
-
             if next_token in self.eos_token_ids:
                 tail = utf8_decoder.decode(b"", final=True)
                 if tail:
@@ -169,8 +163,12 @@ class GiggleBackend(InferenceBackend):
             token_bytes = self.tokenizer.detokenize([next_token])
             token_str = utf8_decoder.decode(token_bytes, final=False)
 
+            t0 = time.time()
+            next_token_next, _ = self.engine.decode_step(next_token, cur_pos)
             dt = time.time() - t0
             tps = 1.0 / dt if dt > 0 else 0.0
+            next_token = next_token_next
+            cur_pos += 1
 
             yield {
                 "token": token_str,

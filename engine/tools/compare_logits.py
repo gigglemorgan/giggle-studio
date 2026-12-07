@@ -22,6 +22,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -33,6 +34,9 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+LLAMA_PROBE_BIN = PROJECT_ROOT / "engine" / "build" / "llama_probe"
+LLAMA_BACKEND_DIR = PROJECT_ROOT / "data" / "third_party" / "llama.cpp" / "build" / "bin"
 
 
 @dataclass
@@ -87,7 +91,12 @@ class LogitsComparisonResult:
         )
         print(f"Greedy Parity (256 tok) : {div256_str}")
 
-        if self.first_divergence_1000 is not None or self.first_divergence_256 is not None:
+        gen_checked = int((self.details or {}).get("gen_tokens_checked", 0))
+        if (
+            gen_checked >= 1000
+            or self.first_divergence_1000 is not None
+            or self.first_divergence_256 is not None
+        ):
             div1000_str = (
                 f"Divergence at token {self.first_divergence_1000}"
                 if self.first_divergence_1000 is not None
@@ -579,8 +588,6 @@ def _run_engine_pass(
     work_dir: Path,
 ) -> tuple[int, list[int], list[dict[str, Any]]]:
     """Run target engine pass first, write chunk logits & engine stats to disk, then unload."""
-    import torch
-
     chunk_size = args.chunk_size
     n_tokens = len(tokens)
     n_ctx = max(4096, n_tokens + args.gen_tokens + 64)
@@ -634,8 +641,6 @@ def _run_engine_pass(
             engine.close()
             del engine
             gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
     else:
         from llama_cpp import Llama
 
@@ -682,6 +687,50 @@ def _run_engine_pass(
     return vocab_size, target_gen_tokens, engine_chunks_meta
 
 
+def _run_llama_probe_logits(
+    model_path: str,
+    tokens: list[int],
+    short_prompt: list[int],
+    chunk_size: int,
+    gen_tokens: int,
+    n_ctx: int,
+    out_dir: Path,
+) -> tuple[int, list[int]]:
+    """Invoke source-built llama_probe logits subcommand and return (vocab_size, gen_tokens)."""
+    tokens_bin = out_dir / "probe_tokens.bin"
+    short_bin = out_dir / "probe_short.bin"
+    np.asarray(tokens, dtype=np.int32).tofile(tokens_bin)
+    np.asarray(short_prompt, dtype=np.int32).tofile(short_bin)
+
+    cmd = [
+        str(LLAMA_PROBE_BIN),
+        "logits",
+        "--model",
+        model_path,
+        "--backend-dir",
+        str(LLAMA_BACKEND_DIR),
+        "--tokens-bin",
+        str(tokens_bin),
+        "--short-tokens-bin",
+        str(short_bin),
+        "--out-dir",
+        str(out_dir),
+        "--chunk-size",
+        str(chunk_size),
+        "--gen-tokens",
+        str(gen_tokens),
+        "--n-ctx",
+        str(n_ctx),
+    ]
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = f"{LLAMA_BACKEND_DIR}:{env.get('LD_LIBRARY_PATH', '')}"
+    subprocess.run(cmd, check=True, env=env)
+    meta = json.loads((out_dir / "ref_meta.json").read_text(encoding="utf-8"))
+    tokens_bin.unlink(missing_ok=True)
+    short_bin.unlink(missing_ok=True)
+    return int(meta["vocab_size"]), [int(t) for t in meta.get("gen_tokens", [])]
+
+
 def _run_reference_pass(
     args: argparse.Namespace,
     tokens: list[int],
@@ -690,8 +739,6 @@ def _run_reference_pass(
     work_dir: Path,
 ) -> tuple[LogitsComparisonResult, list[int]]:
     """Run reference pass chunk-by-chunk after target engine has been unloaded."""
-    import torch
-
     chunk_size = args.chunk_size
     n_tokens = len(tokens)
     parity_jsonl = (
@@ -714,6 +761,8 @@ def _run_reference_pass(
     ref_gen_tokens: list[int] = []
 
     if args.ref_backend == "pytorch":
+        import torch
+
         from engine.reference.loader import load_reference_model
 
         ref_device = args.ref_device
@@ -783,40 +832,72 @@ def _run_reference_pass(
             if ref_device == "cuda":
                 torch.cuda.empty_cache()
     else:
-        from llama_cpp import Llama
-
         n_ctx = max(4096, n_tokens + args.gen_tokens + 64)
-        print(f"[PASS 2/2] Loading llama_cpp reference model ({args.model})...")
-        llm = Llama(
-            model_path=args.model,
-            n_gpu_layers=99,
-            n_ctx=n_ctx,
-            n_batch=chunk_size,
-            logits_all=True,
-            verbose=False,
-        )
-        try:
+        if LLAMA_PROBE_BIN.is_file():
+            probe_dir = work_dir / "llama_probe_ref"
+            probe_dir.mkdir(parents=True, exist_ok=True)
+            print(
+                f"[PASS 2/2] Running source-built llama.cpp (llama_probe) cross-check on {args.model}..."
+            )
+            probe_gen = 0 if args.skip_generation else args.gen_tokens
+            vocab_size, ref_gen_tokens = _run_llama_probe_logits(
+                model_path=args.model,
+                tokens=tokens,
+                short_prompt=short_prompt,
+                chunk_size=chunk_size,
+                gen_tokens=probe_gen,
+                n_ctx=n_ctx,
+                out_dir=probe_dir,
+            )
             for chunk_idx, start in enumerate(range(0, n_tokens, chunk_size)):
                 end = min(start + chunk_size, n_tokens)
-                llm.eval(tokens[start:end])
-                ref_chunk = np.array(llm.scores[start:end], dtype=np.float32)
+                count = end - start
+                ref_file = probe_dir / f"ref_{chunk_idx:04d}.bin"
+                ref_chunk = np.fromfile(ref_file, dtype=np.float32).reshape(count, vocab_size)
 
                 eng_file = work_dir / f"eng_{chunk_idx:04d}.npy"
                 eng_chunk = np.load(eng_file)
                 acc.update_chunk(chunk_idx, ref_chunk, eng_chunk, start_pos=start)
 
                 del ref_chunk, eng_chunk
+                ref_file.unlink(missing_ok=True)
                 eng_file.unlink(missing_ok=True)
                 gc.collect()
+            shutil.rmtree(probe_dir, ignore_errors=True)
+        else:
+            from llama_cpp import Llama
 
-            if not args.skip_generation:
-                print(
-                    f"[PASS 2/2] Running llama_cpp greedy generation ({args.gen_tokens} tokens)..."
-                )
-                ref_gen_tokens = _run_greedy_llama_cpp(llm, short_prompt, args.gen_tokens)
-        finally:
-            del llm
-            gc.collect()
+            print(f"[PASS 2/2] Loading llama_cpp reference model ({args.model})...")
+            llm = Llama(
+                model_path=args.model,
+                n_gpu_layers=99,
+                n_ctx=n_ctx,
+                n_batch=chunk_size,
+                logits_all=True,
+                verbose=False,
+            )
+            try:
+                for chunk_idx, start in enumerate(range(0, n_tokens, chunk_size)):
+                    end = min(start + chunk_size, n_tokens)
+                    llm.eval(tokens[start:end])
+                    ref_chunk = np.array(llm.scores[start:end], dtype=np.float32)
+
+                    eng_file = work_dir / f"eng_{chunk_idx:04d}.npy"
+                    eng_chunk = np.load(eng_file)
+                    acc.update_chunk(chunk_idx, ref_chunk, eng_chunk, start_pos=start)
+
+                    del ref_chunk, eng_chunk
+                    eng_file.unlink(missing_ok=True)
+                    gc.collect()
+
+                if not args.skip_generation:
+                    print(
+                        f"[PASS 2/2] Running llama_cpp greedy generation ({args.gen_tokens} tokens)..."
+                    )
+                    ref_gen_tokens = _run_greedy_llama_cpp(llm, short_prompt, args.gen_tokens)
+            finally:
+                del llm
+                gc.collect()
 
     first_div_256: int | None = None
     first_div_1000: int | None = None
@@ -830,6 +911,7 @@ def _run_reference_pass(
         "ref_backend": args.ref_backend,
         "chunk_size": chunk_size,
         "num_chunks": len(acc.chunk_summaries),
+        "gen_tokens_checked": 0 if args.skip_generation else min(len(target_gen_tokens), len(ref_gen_tokens)),
         "chunks": acc.chunk_summaries,
     }
     result = acc.finalize(
@@ -944,33 +1026,108 @@ def main() -> None:
         default=None,
         help="Optional path to save per-chunk JSONL stats",
     )
+    parser.add_argument(
+        "--phase",
+        type=str,
+        default="all",
+        choices=["all", "engine", "reference"],
+        help="Execution phase; 'all' isolates engine pass in a child subprocess",
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=str,
+        default=None,
+        help="Working directory for intermediate streaming chunks",
+    )
     args = parser.parse_args()
 
     if args.chunk_size < 1 or args.chunk_size > 256:
         parser.error("--chunk-size must be between 1 and 256")
 
-    # Tokenize prompt in a transient step and immediately release tokenizer before engine load
-    tokenizer = _load_tokenizer(args.model)
-    if args.prompt_file and Path(args.prompt_file).is_file():
-        prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
-        tokens = tokenizer.tokenize(prompt_text.encode("utf-8"))[: args.tokens_count]
-        print(f"[INFO] Loaded custom prompt: {len(tokens)} tokens")
-    else:
-        print(f"[INFO] Generating mixed multi-domain prompt (target: {args.tokens_count} tokens)...")
-        _, tokens = build_mixed_prompt(tokenizer, min_tokens=args.tokens_count)
-        print(f"[INFO] Mixed prompt generated: {len(tokens)} tokens")
-    del tokenizer
-    gc.collect()
-
-    short_prompt = tokens[: min(64, len(tokens))]
-    work_dir = PROJECT_ROOT / "data" / "logs" / f"tmp_parity_{os.getpid()}"
+    work_dir = (
+        Path(args.work_dir)
+        if args.work_dir
+        else PROJECT_ROOT / "data" / "logs" / f"tmp_parity_{os.getpid()}"
+    )
     work_dir.mkdir(parents=True, exist_ok=True)
+    inputs_file = work_dir / "inputs.json"
+
+    if args.phase in {"all", "all_inline"} or not inputs_file.is_file():
+        # Tokenize prompt in a transient step and immediately release tokenizer before engine load
+        tokenizer = _load_tokenizer(args.model)
+        if args.prompt_file and Path(args.prompt_file).is_file():
+            prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
+            tokens = tokenizer.tokenize(prompt_text.encode("utf-8"))[: args.tokens_count]
+            print(f"[INFO] Loaded custom prompt: {len(tokens)} tokens")
+        else:
+            print(
+                f"[INFO] Generating mixed multi-domain prompt (target: {args.tokens_count} tokens)..."
+            )
+            _, tokens = build_mixed_prompt(tokenizer, min_tokens=args.tokens_count)
+            print(f"[INFO] Mixed prompt generated: {len(tokens)} tokens")
+        del tokenizer
+        gc.collect()
+        short_prompt = tokens[: min(64, len(tokens))]
+        inputs_file.write_text(
+            json.dumps({"tokens": tokens, "short_prompt": short_prompt}),
+            encoding="utf-8",
+        )
+    else:
+        payload = json.loads(inputs_file.read_text(encoding="utf-8"))
+        tokens = [int(t) for t in payload["tokens"]]
+        short_prompt = [int(t) for t in payload["short_prompt"]]
+
+    if args.phase == "engine":
+        _run_engine_pass(args, tokens, short_prompt, work_dir)
+        return
 
     try:
-        _, target_gen_tokens, _ = _run_engine_pass(args, tokens, short_prompt, work_dir)
+        if args.phase == "all":
+            sub_cmd = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--model",
+                args.model,
+                "--tokens-count",
+                str(args.tokens_count),
+                "--chunk-size",
+                str(args.chunk_size),
+                "--engine",
+                args.engine,
+                "--ref-backend",
+                args.ref_backend,
+                "--ref-device",
+                args.ref_device,
+                "--quant-type",
+                args.quant_type,
+                "--gen-tokens",
+                str(args.gen_tokens),
+                "--dtype",
+                args.dtype,
+                "--phase",
+                "engine",
+                "--work-dir",
+                str(work_dir),
+            ]
+            if args.prompt_file:
+                sub_cmd.extend(["--prompt-file", args.prompt_file])
+            if args.limit_layers is not None:
+                sub_cmd.extend(["--limit-layers", str(args.limit_layers)])
+            if args.skip_generation:
+                sub_cmd.append("--skip-generation")
+            subprocess.run(sub_cmd, check=True)
+            target_gen_tokens = json.loads(
+                (work_dir / "target_gen.json").read_text(encoding="utf-8")
+            )
+        else:
+            target_gen_tokens = json.loads(
+                (work_dir / "target_gen.json").read_text(encoding="utf-8")
+            )
+
         result, _ = _run_reference_pass(args, tokens, short_prompt, target_gen_tokens, work_dir)
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        if args.phase != "engine":
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     result.print_summary()
 
