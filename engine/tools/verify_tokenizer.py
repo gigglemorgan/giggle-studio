@@ -7,11 +7,21 @@ across English, Turkish, code, whitespace, numbers, and special characters.
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from engine.python.tokenizer import GiggleTokenizer
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from engine.python.tokenizer import GiggleTokenizer  # noqa: E402
+
+LLAMA_TOKENIZE_BIN = PROJECT_ROOT / "data" / "third_party" / "llama.cpp" / "build" / "bin" / "llama-tokenize"
+LLAMA_BIN_DIR = LLAMA_TOKENIZE_BIN.parent
 
 try:
     from llama_cpp import Llama
@@ -86,8 +96,27 @@ def verify_tokenizer_parity(model_path: str | Path) -> bool:
         detokenized = giggle_tok.detokenize(tokens).decode("utf-8", errors="replace")
 
         llama_match = True
+        llama_tokens: list[int] | None = None
         if llm is not None:
             llama_tokens = llm.tokenize(raw_bytes, add_bos=False)
+            llama_match = tokens == llama_tokens
+        elif LLAMA_TOKENIZE_BIN.is_file():
+            env = dict(os.environ)
+            env["LD_LIBRARY_PATH"] = f"{LLAMA_BIN_DIR}:{env.get('LD_LIBRARY_PATH', '')}"
+            out = subprocess.check_output(
+                [
+                    str(LLAMA_TOKENIZE_BIN),
+                    "-m",
+                    str(model_path),
+                    "--ids",
+                    "--no-bos",
+                    "--log-disable",
+                    "--stdin",
+                ],
+                input=raw_bytes,
+                env=env,
+            )
+            llama_tokens = json.loads(out.decode("utf-8").strip())
             llama_match = tokens == llama_tokens
 
         # Verify round-trip equality and llama.cpp token-for-token equality
@@ -104,9 +133,9 @@ def verify_tokenizer_parity(model_path: str | Path) -> bool:
         if not is_exact and status == "MISMATCH":
             print(f"  Expected: {case.text!r}")
             print(f"  Got     : {detokenized!r}")
-            if llm is not None and not llama_match:
+            if llama_tokens is not None and not llama_match:
                 print(f"  Giggle tokens: {tokens[:20]}")
-                print(f"  Llama  tokens: {llm.tokenize(raw_bytes, add_bos=False)[:20]}")
+                print(f"  Llama  tokens: {llama_tokens[:20]}")
 
     print("=" * 60)
     result_str = "ALL TOKENIZER PARITY TESTS PASSED" if all_passed else "SOME TESTS FAILED"

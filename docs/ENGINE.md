@@ -1,59 +1,58 @@
 # Giggle Engine (`giggle-engine`)
 
-Giggle Engine is Giggle Studio's open-source (Apache-2.0) high-performance LLM inference engine, purpose-built and optimized for **NVIDIA GeForce RTX 5070 (Blackwell `sm_120`, 12 GB VRAM)** (experimental).
+Giggle Engine is Giggle Studio's open-source (Apache-2.0) **experimental** CUDA LLM inference engine, purpose-built and optimized for **NVIDIA GeForce RTX 5070 (Blackwell `sm_120`, 12 GB VRAM)**.
 
 ---
 
 ## 1. Toolchain & Prerequisites
 
 - **CUDA Toolkit Requirement:** **CUDA Toolkit >= 12.8 required** (Blackwell architecture `sm_120` / `sm_120a` compute capability 12.0 requires NVCC >= 12.8).
-- **Verified Environment:**
-  - Compiler: NVIDIA (R) Cuda compiler driver release 13.0, `V13.0.88` (`CUDA_HOME=/usr/local/cuda-13.0`).
-  - Driver: NVIDIA Driver `595.104.02` (CUDA Driver API 13.2).
-  - Target Architecture: `-arch=sm_120` / `sm_120a`.
-- **System Doctor Integration:** Giggle Studio's Doctor check (`backend/app/api/system.py`) dynamically discovers the CUDA Toolkit via `CUDA_HOME` or `PATH` (fallback `/usr/local/cuda`), queries `nvcc --version`, and flags an error if `nvcc < 12.8`.
-- **Concurrency & Resource Discipline:** GPU runs are synchronized via `scripts/gpu_run.sh` under `flock /tmp/giggle-gpu.lock` with automatic GPU compute load verification before execution.
+- **Verified Environment (CachyOS / Arch Linux):**
+  - Compiler: NVIDIA (R) CUDA compiler driver release `13.5`, `V13.5.37` (`CUDA_HOME=/opt/cuda`), host compiler `/usr/bin/g++` (`GCC 16.2.1 20261122` via `NVCC_CCBIN` / `CMAKE_CUDA_HOST_COMPILER`).
+  - Driver: NVIDIA Driver `620.85.02` (`CUDA UMD 13.5`).
+  - Python & Node: Python `3.12.16` (`.venv` via `uv venv --python 3.12`).
+  - Target Architecture: `-arch=sm_120` (`CMAKE_CUDA_ARCHITECTURES=120`).
+- **System Doctor Integration:** Giggle Studio's Doctor check (`backend/app/api/system.py` / `scripts/doctor.py`) dynamically discovers the CUDA Toolkit via `CUDA_HOME` or `PATH` (fallback `/opt/cuda` and `/usr/local/cuda`), queries `nvcc --version`, and verifies isolated `giggle-engine` readiness (`libgiggle_engine.so` present and zero `llama.cpp` symbols/modules loaded).
+- **Backend Isolation & Selection:** `giggle-engine` and `llama.cpp` are strictly separate, user-selectable backends (chosen in the UI model-load dialog or API). Selecting `giggle-engine` never starts, imports, or falls back to `llama.cpp`; unsupported models fail explicitly with a Turkish message suggesting manual `llama.cpp` selection.
+- **Concurrency & Resource Discipline:** GPU runs are synchronized via `scripts/gpu_run.sh` under `flock /tmp/giggle-gpu.lock` + `scripts/memguard.py` (6.0 GiB process-tree RSS limit, >= 4.0 GiB pre-start `MemAvailable` check, GPU idle verification).
 
 ---
 
 ## 2. Objectives & Success Criteria
 
 - **Target Hardware:** NVIDIA GeForce RTX 5070 12GB VRAM (Blackwell `sm_120`, Compute Capability 12.0)
-- **Primary Goal:** Match or slightly beat `llama.cpp` CUDA backend on single-stream decode tokens/s (batch 1, $\ge 100\%$ on 2 of 3 target models, $\ge 95\%$ on the third), prompt processing ($\ge 90\%$), and peak VRAM ($\le$ llama.cpp + 5%).
-- **Permanent Fallback:** `llama.cpp` remains integrated as fallback backend and benchmark baseline.
+- **Target Model Matrix:** `Qwen2.5-0.5B-Instruct`, `Qwen2.5-3B-Instruct`, `Meta-Llama-3.1-8B-Instruct` (all `Q4_K_M`, `n_ctx=4096`)
+- **Primary Performance & Memory Targets (M2–M4):** Pure single-stream decode $\ge 100\%$ of `llama.cpp` median on $\ge 2$ of the 3 target models and $\ge 95\%$ on the third; prompt processing (`pp512`) $\ge 90\%$ (scheduled in M4); peak VRAM $\le$ `llama.cpp` $+ 5\%$.
+- **Fallback Backend:** `llama.cpp` built from source remains an independent selectable backend and reference benchmark baseline.
 
 ---
 
-## 3. llama.cpp Baseline Measurements (RTX 5070 sm_120)
+## 3. llama.cpp Baseline Measurements (RTX 5070 `sm_120`, `n_ctx=4096`)
 
-### 3.1 Primary Baseline (Source Build on Blackwell `sm_120a`)
-- **Source Repository:** `data/third_party/llama.cpp` (Git Commit: `b019be0`)
-- **CMake Build Flags:** `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc`
-- **Execution Environment:** Synchronized under `scripts/gpu_run.sh` (`flock /tmp/giggle-gpu.lock`), 10 timed runs (warm-up=2), Flash Attention ON (`-fa 1`), all layers on GPU (`-ngl 99`).
+### 3.1 Source Build & Harness Methodology (`commit 9b2d800`)
+- **Source Repository:** `data/third_party/llama.cpp` (Git Commit: `9b2d800`)
+- **CMake Build Flags:** `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=data/bin/llamacpp -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc -DCMAKE_CUDA_HOST_COMPILER=$NVCC_CCBIN`
+- **Unified Probe (`engine/bench/llama_probe.cpp`) & Official `llama-bench`:** Executed under `scripts/gpu_run.sh` (`n_ctx=4096`, `runs=10`, `warmup=8`, `fa=auto`, `-ngl 99`). `tg256` prefills 32 prompt tokens and synchronizes first, then times only 256 uninterrupted single-token decode steps using CUDA backend greedy sampling (`cparams.samplers` + `llama_sampler_chain` with `llama_sampler_init_greedy()`, matching `GiggleEngine`'s GPU argmax without per-token host logits copies or 2.4 MB `std::vector<llama_token_data>` `mmap`/`munmap` churn). `e2e_decode_256` (32 prefill + 255 decode) and `pp512` (`n_batch=2048`, `n_ubatch=512`) are measured as separate passes.
 
-| Model | Test | Prompt | Gen | Median t/s | StdDev | CV (%) | Min | Max | TTFT (ms) | Peak VRAM | Temp | SM Clock |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `pp512` | 512 | 0 | **43,239.30** | 4,116.54 | 9.52% | 29,991.20 | 44,769.40 | 0.00 | 3,060 MB | 41°C | 2,992 MHz |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `pp4096` | 4096 | 0 | **36,299.35** | 2,146.69 | 5.91% | 33,489.90 | 40,436.00 | 0.00 | 3,060 MB | 41°C | 2,992 MHz |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `tg128` | 0 | 128 | **503.51** | 38.42 | 7.63% | 389.61 | 514.60 | 0.00 | 3,073 MB | 42°C | 3,030 MHz |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `tg256` | 0 | 256 | **507.19** | 3.33 | **0.66%** | 498.72 | 511.23 | 0.00 | 3,073 MB | 42°C | 3,030 MHz |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `e2e_decode_256` | 32 | 256 | **371.60** | 39.99 | 10.76% | 347.50 | 466.30 | 506.28 | 3,343 MB | 38°C | 3,036 MHz |
-| **qwen2.5-3b-instruct-q4_k_m.gguf** | `pp512` | 512 | 0 | **9,406.33** | 801.92 | 8.53% | 7,406.05 | 10,080.60 | 0.00 | 3,064 MB | 60°C | 2,970 MHz |
-| **qwen2.5-3b-instruct-q4_k_m.gguf** | `pp4096` | 4096 | 0 | **9,339.60** | 41.31 | **0.44%** | 9,295.21 | 9,419.58 | 0.00 | 3,064 MB | 60°C | 2,970 MHz |
-| **qwen2.5-3b-instruct-q4_k_m.gguf** | `tg128` | 0 | 128 | **199.33** | 10.25 | 5.14% | 168.15 | 200.01 | 0.00 | 3,064 MB | 56°C | 3,007 MHz |
-| **qwen2.5-3b-instruct-q4_k_m.gguf** | `tg256` | 0 | 256 | **179.21** | 17.07 | 9.53% | 153.06 | 200.48 | 0.00 | 3,064 MB | 56°C | 3,007 MHz |
-| **qwen2.5-3b-instruct-q4_k_m.gguf** | `e2e_decode_256` | 32 | 256 | **150.45** | 17.17 | 11.41% | 138.20 | 181.10 | 409.98 | 3,110 MB | 53°C | 3,024 MHz |
+| Model (`Q4_K_M`, `n_ctx=4096`) | Test (`llama_probe`) | Prompt / Gen | Median t/s | StdDev | CV (%) | Min | Max | TTFT (ms) | Temp | SM Clock |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **qwen2.5-0.5b-instruct** | `tg256` (pure) | 32 / 256 | **733.19** | 0.50 | **0.07%** | 732.20 | 733.70 | 3.29 | 46.9°C | 2,915 MHz |
+| **qwen2.5-0.5b-instruct** | `e2e_decode_256` | 32 / 256 | **729.27** | 2.66 | **0.37%** | 721.14 | 730.15 | 3.29 | 46.9°C | 2,915 MHz |
+| **qwen2.5-0.5b-instruct** | `pp512` | 512 / 0 | **50,835.26** | 364.28 | **0.72%** | 49,716.45 | 51,018.39 | - | 46.9°C | 2,915 MHz |
+| **qwen2.5-3b-instruct** | `tg256` (pure) | 32 / 256 | **264.39** | 7.24 | **2.74%** | 243.80 | 265.82 | 8.23 | 65.8°C | 2,934 MHz |
+| **qwen2.5-3b-instruct** | `e2e_decode_256` | 32 / 256 | **262.07** | 11.37 | 4.34% | 235.40 | 264.83 | 8.23 | 65.8°C | 2,934 MHz |
+| **qwen2.5-3b-instruct** | `pp512` | 512 / 0 | **12,441.88** | 600.89 | 4.83% | 11,078.50 | 12,498.98 | - | 65.8°C | 2,934 MHz |
+| **Meta-Llama-3.1-8B-Instruct** | `tg256` (pure) | 32 / 256 | **120.00** | 1.27 | **1.06%** | 117.49 | 121.71 | 15.10 | 72.5°C | 2,911 MHz |
+| **Meta-Llama-3.1-8B-Instruct** | `e2e_decode_256` | 32 / 256 | **120.28** | 2.42 | **2.01%** | 115.25 | 122.43 | 15.10 | 72.5°C | 2,911 MHz |
+| **Meta-Llama-3.1-8B-Instruct** | `pp512` | 512 / 0 | **5,021.73** | 160.87 | 3.20% | 4,732.78 | 5,356.65 | - | 72.5°C | 2,911 MHz |
 
-### 3.2 Secondary Baseline (Prebuilt Binary: Hermes `b11671`, Commit `ba3c05f71`)
+Official `llama-bench` CLI reference (`-ngl 99 -fa auto -p 512,512,4096 -n 256 -r 10`, discarding initial cold `pp512`):
+- **0.5B:** `tg256 = 753.76 tok/s (CV=0.36%)`, `pp4096 = 46,757.28 tok/s (CV=0.18%)`, `pp512 = 50,602.56 tok/s (CV=5.48%)`.
+- **3B:** `tg256 = 242.19 tok/s (CV=1.87%)`, `pp4096 = 10,740.77 tok/s (CV=1.98%)`, `pp512 = 11,243.51 tok/s (CV=2.26%)`.
+- **8B:** `tg256 = 123.28 tok/s (CV=1.10%)`, `pp4096 = 4,921.67 tok/s (CV=1.56%)`, `pp512 = 5,155.05 tok/s (CV=3.40%)`.
+*(All pure `tg256` baselines achieve CV < 3%. Minor CV elevation 3.2%–5.5% on short `pp512`/`3B e2e` bursts is caused by single-run outliers under unpinned desktop GPU boost/thermal scaling on ~10–41 ms execution windows.)*
 
-| Model | Test | Prompt | Gen | Median t/s | StdDev | CV (%) | Min | Max | TTFT (ms) | Peak VRAM | Temp | SM Clock |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `pp512` | 512 | 0 | **36,367.48** | 4,552.16 | 12.52% | 31,815.32 | 40,919.63 | 0.00 | 1,366 MB | 38°C | 3,030 MHz |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `pp4096` | 4096 | 0 | **37,889.25** | 248.93 | **0.66%** | 37,640.32 | 38,138.18 | 0.00 | 1,366 MB | 38°C | 3,030 MHz |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `tg256` | 0 | 256 | **573.60** | 6.38 | **1.11%** | 567.21 | 579.98 | 0.00 | 1,366 MB | 38°C | 3,030 MHz |
-| **qwen2.5-0.5b-instruct-q4_k_m.gguf** | `e2e_decode_256` | 32 | 256 | **431.00** | 19.94 | 4.63% | 376.10 | 437.60 | 295.00 | 1,469 MB | 38°C | 3,032 MHz |
-
-Raw CSV logs recorded in `docs/benchmarks/baseline_llama_cpp.csv` and report in `docs/BASELINE.md`.
+Full comparison tables and CSV/JSON logs are in `docs/BASELINE.md`, `docs/benchmarks/m1b_comparison.csv`, and `docs/benchmarks/m1b_vram_comparison.csv`.
 
 ---
 
@@ -109,58 +108,73 @@ Greedy Parity (1000 tok): Divergence at token 38
 
 | Milestone | Description | Status | Verification Gate |
 | :--- | :--- | :---: | :--- |
-| **M0** | Ground truth PyTorch reference, benchmark harness, baseline metrics, logits tool | **Completed** | PyTorch reference + logits parity ($\ge 99.9\%$ cosine similarity, 100% top-1 match on short, 96% on 2048 tokens), tokenizer parity verified, baseline benchmark recorded on RTX 5070 with CV < 3% on tg256/pp4096. Tagged `engine-m0b-done`. |
-| **M1** | Naive CUDA engine (F16, Q8_0, Q4_K_M), parity pass, backend integration | **Completed** | Logits parity vs reference (Cosine 0.999994, Top-1 99.95%, Greedy 256 tok 100% identical), 271.54 tok/s naive decode, 657.8 MB VRAM, supervisor IPC streaming verified. Tagged `engine-m1-done`. |
-| **M2** | Decode optimization (weight repacking, GEMV fusion, flash decoding, GPU sampling) | *In Progress* | Individual kernel speedups measured vs achievable memory bandwidth. |
-| **M3** | Launch overhead removal (CUDA Graphs, small-model megakernel experiment) | *Pending* | Measured against graph version. |
-| **M4** | Prefill optimization (chunked prefill, tensor-core GEMM) | *Pending* | Prompt-processing speedup verification. |
+| **M0** | Ground truth PyTorch reference, benchmark harness, baseline metrics, logits tool | **Completed** | Tagged `engine-m0b-done`. |
+| **M1** | Naive CUDA engine (F16, Q8_0, Q5_0, Q4_K, Q6_K), parity pass, backend integration | **Completed** | Tagged `engine-m1-done`. |
+| **M1b** | Multi-model audit (`0.5B`/`3B`/`8B`), pure `tg256`, symmetric VRAM, isolation tests | **Completed** | Streamed 2048-tok parity + 1000-tok greedy parity, pure `tg256` vs `llama.cpp`, `cudaMemGetInfo` + `nvidia-smi` VRAM audit, isolation tests. Tagged `engine-m1b-done`. |
+| **M1c** | Broad GGUF coverage inventory, declarative architecture registry, GGUF tokenizer & chat template | *Next* | Coverage matrix `docs/COVERAGE.md`, registry dispatch, zero regression on `0.5B`/`3B`/`8B`. |
+| **M2** | Decode optimization (weight repacking, vectorized loads, `Q8_1`/shared activations, GEMV fusion, Flash-Decoding, quantized embeddings) | *Pending* | Pure decode speedup measured vs achievable memory bandwidth & VRAM target $\le$ `llama.cpp` $+ 5\%$. |
+| **M3** | Launch overhead removal (CUDA Graphs, small-model megakernel experiment) | *Pending* | Measured against graph version ($\ge 100\%$ on 2/3 models, $\ge 95\%$ on 3rd). |
+| **M4** | Prefill optimization (chunked prefill, tensor-core GEMM, FlashAttention) | *Pending* | Prompt-processing (`pp512`) $\ge 90\%$ of `llama.cpp`. |
 | **M5** | Product integration (Giggle Engine vs llama.cpp UI comparison, Doctor checks, docs) | *Pending* | Live side-by-side benchmark button in Giggle Studio UI. |
 
 ---
 
-## 6. Milestone M1: Naive CUDA Engine Verification & Benchmarks
+## 6. Milestone M1 & M1b Audit: Naive CUDA Engine Verification & Benchmarks
 
-Milestone M1 delivers a correct, verified naive CUDA inference engine compiled for Blackwell `sm_120`:
+Milestone M1 delivers an **experimental** naive CUDA inference engine compiled for Blackwell `sm_120`, and Milestone M1b audits its accuracy, decode/prefill throughput, VRAM footprint, and isolation across all three matrix models:
 
 ### 6.1 Kernel Architecture & Native Mixed Quantization
 - **Layer Normalization:** `kernels/rmsnorm.cu` (FP16 RMSNorm with warp/block reductions and epsilon parameter).
-- **Position Embedding & KV Staging:** `kernels/rope.cu` (`rotate_half` RoPE with fused KV-cache writing).
+- **Position Embedding & KV Staging:** `kernels/rope.cu` (both `NORM` and `NEOX` layouts + per-frequency scaling factors for Llama-3.1 RoPE, fused KV-cache writing).
 - **Activation:** `kernels/swiglu.cu` (Elementwise $\text{silu}(\text{gate}) \odot \text{up}$).
-- **Decode Attention:** `kernels/attention.cu` (GQA-aware decode attention kernel with block-reduced softmax normalization).
+- **Decode Attention:** `kernels/attention.cu` (GQA-aware decode attention kernel supporting variable `head_dim` and GQA ratios).
 - **Sampling:** `kernels/sampling.cu` (Greedy GPU argmax sampler returning integer token ID directly without host allocs).
 - **Quantized Matrix-Vector Multiplication (GEMV):**
   - FP16: `kernels/gemv_f16.cu` with fused bias and residual addition.
   - Q8_0: `kernels/gemv_q8_0.cu` (32 elements per block, FP16 scale).
   - Q5_0: `kernels/gemv_q5_0.cu` (32 elements per 22-byte block, 5-bit unpacked via warp reduction).
   - Q4_K: `kernels/gemv_q4_k.cu` (256-element superblocks, 144 bytes, 6-bit scales/mins).
-  - Q6_K: `kernels/gemv_q6_k.cu` (256-element superblocks, 210 bytes, 4-bit lower + 2-bit upper unpack).
-  - Native router loads standard GGUF `Q4_K_M` layout directly: Q5_0 (Q-proj), Q8_0 (V-proj, lm_head), Q6_K (down-proj), Q4_K (gate/up-proj).
+  - Q6_K: `kernels/gemv_q6_k.cu` (256-element superblocks, 210 bytes, both residual-add and untied `output.weight` FP32 logits output).
+  - Native router loads standard GGUF `Q4_K_M` weights directly (`Q4_K`/`Q5_0`/`Q6_K`/`Q8_0`/`F16`) and passes host memory limits cleanly via row-chunked loading and `madvise(MADV_DONTNEED)`.
 
-### 6.2 Parity Verification on 2,048 Tokens (`data/models/qwen2.5-0.5b-instruct-q4_k_m.gguf`)
-- **Tokens Evaluated:** 2,048
-- **Vocab Size:** 151,936 (311,164,928 total logits compared)
-- **Max Absolute Difference:** 0.492585
-- **Mean Absolute Difference:** 0.006317
-- **Median Absolute Difference:** 0.005058
-- **Mean KL Divergence:** 0.000022
-- **Cosine Similarity:** **0.999994** (Target $\ge 0.995$)
-- **Top-1 Agreement:** **99.95%** (Target $\ge 98.0%$)
-- **Top-5 Agreement:** 99.67%
-- **Top-10 Agreement:** 99.65%
-- **Greedy Generation (256 tokens):** **100% Identical Parity** (First divergence: None)
+### 6.2 Streamed Parity Verification (2,048 Prompt Tokens + 1,000 Greedy Tokens, `Q4_K_M`)
 
-### 6.3 Measured M1 Naive Engine Benchmarks vs llama.cpp Baseline (RTX 5070 sm_120)
+| Model | Reference Backend | Prompt Tokens | Max Abs Diff | Mean Abs Diff | Mean KL | Cosine Sim | Top-1 Agreement | Perplexity (Ref / Engine) | Greedy (256 / 1000 tok) | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Qwen2.5-0.5B-Instruct** | PyTorch FP16 (CUDA) | 2,048 | 0.169282 | 0.005686 | 0.000021 | **0.999995** | **99.90%** | 79.2615 / 79.2527 | 100% identical / 100% identical | **PASSED** |
+| **Qwen2.5-3B-Instruct** | PyTorch FP16 (CUDA) | 2,048 | 0.256623 | 0.005043 | 0.000016 | **0.999996** | **99.37%** | 39.5216 / 39.5168 | 100% identical / 100% identical | **PASSED** |
+| **Llama-3.1-8B-Instruct** | `llama.cpp` (`9b2d800`, same-quant) | 2,048 | 1.011983 | 0.030983 | 0.000492 | **0.999881** | **98.34%** | 36.5153 / 36.5030 | Div at tok 37 / Div at tok 37 | **PASSED** *(cross-engine)* |
+| **Llama-3.1-8B (`--limit-layers 12`)** | PyTorch FP16 (CUDA) | 512 | 0.165793 | 0.003927 | 0.000016 | **0.999996** | **98.83%** | - | Div at tok 162 *(truncated 12L net)* | Cross-check verified |
 
-| Engine / Backend | Model & Quant | Test Type | Prompt / Gen | Median t/s | StdDev | CV (%) | TTFT (ms) | Peak VRAM |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GiggleEngine M1 (Native)** | Qwen2.5-0.5B Q4_K_M | `e2e_decode_256` | 32 / 256 | **271.54** | 3.26 | 1.20% | 106.11 | **657.8 MB** |
-| llama.cpp source (`b019be0`) | Qwen2.5-0.5B Q4_K_M | `e2e_decode_256` | 32 / 256 | 371.60 | 39.99 | 10.76% | 506.28 | 3,343 MB |
-| **GiggleEngine M1 (Native)** | Qwen2.5-0.5B Q4_K_M | `pp512` | 512 / 0 | **253.21** | 0.86 | 0.34% | - | **657.8 MB** |
-| llama.cpp source (`b019be0`) | Qwen2.5-0.5B Q4_K_M | `pp512` | 512 / 0 | 43,239.30 | 4,116.54 | 9.52% | - | 3,060 MB |
+*Notes on Llama-3.1-8B Reference Limitation:* Full-precision FP16 weights for an 8B model (~16 GB) exceed the RTX 5070's 12 GB VRAM, and CPU FP32/FP16 inference of 8B is omitted to stay within the 16 GB system's 6.0 GiB process-tree RSS limit. Full-2048-token 8B parity is therefore audited against source-built `llama.cpp` (`9b2d800`, 7/7 sampled positions at `[0, 63, 255, 511, 1023, 1535, 2047]` match `top1` 100% and `top5_overlap=1.0`). The `max_abs=1.012` / token-37 greedy divergence against `llama.cpp` matches the M0 finding (`max_abs=1.004` / token-38 on 0.5B): `llama.cpp` quantizes intermediate activations to `Q8_1` inside `Q4_K`/`Q6_K` GEMV/MMVQ kernels whereas `giggle-engine` and PyTorch retain `FP16` activations. The `--limit-layers 12` PyTorch FP16 CUDA check confirms `Cosine=0.999996` and `Max Abs Diff=0.165793`, verifying Llama-3 RoPE scaling, GQA `32:8`, `Q6_K attn_v`, and untied `Q6_K output.weight`.
 
-*Analysis & Bottlenecks:*
-- **Decode Speed:** Naive M1 achieves **271.5 tok/s** (~73% of llama.cpp) using uncoalesced per-thread block dequantization without weight repacking, shared memory caching, or kernel fusion.
-- **VRAM Footprint:** Internal preallocated GPU pool uses only **657.8 MB**, ~5x less than llama.cpp's 3,343 MB allocation.
-- **Prefill Speed:** Naive M1 prefill sequentially executes single-token steps (unbatched GEMV), creating an expected bottleneck. Batched tensor-core GEMM is scheduled for M4.
-- **Optimization Roadmap for M2:** Decode speedup will come from compile-time shape specialization, 128-bit load repacking, SwiGLU+GEMV epilogue fusion, and Flash-Decoding.
+### 6.3 Measured M1b Performance vs `llama.cpp` (`commit 9b2d800`, `n_ctx=4096`, `runs=10`, `warmup=8`)
+
+| Model (`Q4_K_M`) | Metric | `giggle-engine` (Median / CV) | `llama.cpp` `llama_probe` (Median / CV) | Ratio (`giggle / llama`) | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Qwen2.5-0.5B** | `tg256` (pure) | **334.82 tok/s** (0.08%) | 733.19 tok/s (0.07%) | **45.67%** | TTFT: 84.93 ms vs 3.29 ms |
+| **Qwen2.5-0.5B** | `e2e_decode_256` | **302.48 tok/s** (0.02%) | 729.27 tok/s (0.37%) | **41.48%** | Token-by-token prefill in M1 |
+| **Qwen2.5-0.5B** | `pp512` | **310.53 tok/s** (0.01%) | 50,835.26 tok/s (0.72%) | **0.61%** | GEMM batched prefill is M4 |
+| **Qwen2.5-3B** | `tg256` (pure) | **92.10 tok/s** (1.50%) | 264.39 tok/s (2.74%) | **34.83%** | TTFT: 325.64 ms vs 8.23 ms |
+| **Qwen2.5-3B** | `e2e_decode_256` | **83.84 tok/s** (1.29%) | 262.07 tok/s (4.34%) | **31.99%** | Token-by-token prefill in M1 |
+| **Qwen2.5-3B** | `pp512` | **88.89 tok/s** (1.25%) | 12,441.88 tok/s (4.83%) | **0.71%** | GEMM batched prefill is M4 |
+| **Llama-3.1-8B** | `tg256` (pure) | **45.97 tok/s** (1.03%) | 120.00 tok/s (1.06%) | **38.31%** | TTFT: 682.71 ms vs 15.10 ms |
+| **Llama-3.1-8B** | `e2e_decode_256` | **41.01 tok/s** (0.87%) | 120.28 tok/s (2.01%) | **34.10%** | Token-by-token prefill in M1 |
+| **Llama-3.1-8B** | `pp512` | **44.39 tok/s** (1.43%) | 5,021.73 tok/s (3.20%) | **0.88%** | GEMM batched prefill is M4 |
+
+### 6.4 Symmetric VRAM Audit (`n_ctx=4096`, `cudaMemGetInfo` & `nvidia-smi`)
+
+| Model (`Q4_K_M`, `n_ctx=4096`) | Engine | `cudaMemGetInfo` Peak Delta | `nvidia-smi` Peak (`+Delta`) | Internal Pool | Delta vs `llama.cpp` |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Qwen2.5-0.5B-Instruct** | `giggle-engine` | **760.6 MiB** | 2,394 MiB (+931 MiB) | 681.84 MiB | **-1.9%** |
+| **Qwen2.5-0.5B-Instruct** | `llama.cpp` | **775.1 MiB** | 2,424 MiB (+957 MiB) | - | baseline |
+| **Qwen2.5-3B-Instruct** | `giggle-engine` | **2,855.4 MiB** | 4,515 MiB (+3,026 MiB) | 2,572.52 MiB | **+23.1%** |
+| **Qwen2.5-3B-Instruct** | `llama.cpp` | **2,320.0 MiB** | 3,955 MiB (+2,490 MiB) | - | baseline |
+| **Llama-3.1-8B-Instruct** | `giggle-engine` | **6,120.0 MiB** | 7,755 MiB (+6,290 MiB) | 5,917.59 MiB | **+17.1%** |
+| **Llama-3.1-8B-Instruct** | `llama.cpp` | **5,228.0 MiB** | 6,863 MiB (+5,398 MiB) | - | baseline |
+
+*Audit Findings & Bottleneck Summary:*
+- **Decode Speed Gap (`35%–46%`):** Naive M1 decode kernels use scalar/warp-per-row FP16 activations without `Q8_1`/`dp4a` activation quantization, 128-bit weight repacking, fused QKV/SwiGLU projections, or CUDA Graphs. Closing this gap to $\ge 100\%$ of `llama.cpp` is the goal of **M2** and **M3**.
+- **Prefill Speed:** Current M1 prefill processes prompts via a sequential **token-by-token GEMV loop**, yielding $0.6\%–0.9\%$ of `llama.cpp` batched prefill; cuBLAS/CUTLASS batched GEMM + FlashAttention prefill is scheduled for **M4**.
+- **VRAM Footprint:** Removing M1's asymmetric measurement baseline refutes the earlier `"~5x less memory"` claim: `giggle-engine` currently uses **+17%–23% more VRAM** on 3B/8B because `token_embd.weight` is dequantized to FP16 on load (e.g., ~1,002 MiB vs ~280 MiB quantized on 8B) plus fixed context scratch. Keeping `token_embd` quantized and tightening workspace buffers is scheduled for **M2**.
 

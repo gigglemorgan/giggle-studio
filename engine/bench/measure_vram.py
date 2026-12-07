@@ -73,10 +73,11 @@ def _measure_giggle_worker(model_path: str, n_ctx: int, prompt_len: int, gen_len
     """Child-process worker measuring GiggleEngine VRAM cleanly."""
     from engine.python.giggle_engine import GiggleEngine, cuda_mem_get_info
 
+    # Measure OS-level nvidia-smi before CUDA primary context creation (matches llama_probe)
+    smi_base = query_nvidia_smi_used_mb()
     # First call initializes CUDA primary context; second captures steady baseline
     cuda_mem_get_info()
     base_free, total_bytes = cuda_mem_get_info()
-    smi_base = query_nvidia_smi_used_mb()
 
     engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx)
     after_load_free, _ = cuda_mem_get_info()

@@ -67,7 +67,32 @@ class ComparisonRow:
 
 
 def get_gpu_telemetry() -> dict[str, float]:
-    """Query GPU utilization, VRAM used, temperature, and SM clock via nvidia-smi."""
+    """Query GPU utilization, VRAM used, temperature, and SM clock via NVML or nvidia-smi."""
+    try:
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+            mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            temp = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
+            sm_clk = pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM)
+            return {
+                "gpu_util_pct": float(util.gpu),
+                "vram_mb": float(mem.used) / (1024.0 * 1024.0),
+                "temp_c": float(temp),
+                "sm_clock_mhz": float(sm_clk),
+            }
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        pass
+
     try:
         out = subprocess.check_output(
             [
@@ -273,7 +298,7 @@ def _run_llama_probe_subprocess(
         temps.append(telem["temp_c"])
         clocks.append(telem["sm_clock_mhz"])
         peak_vram = max(peak_vram, telem["vram_mb"])
-        time.sleep(0.2)
+        time.sleep(1.0)
 
     stdout, stderr = proc.communicate()
     if proc.returncode != 0:
@@ -513,7 +538,7 @@ def main() -> None:
             l_ttft_med,
             g_ttft_med,
             "pure 256 single-token decode steps (prompt prefilled first)",
-            f"fa={args.flash_attn}, pure 256 decode steps",
+            f"fa={args.flash_attn}, GPU backend greedy sampler, pure 256 decode steps",
         )
         _append_pair_rows(
             rows,
@@ -532,7 +557,7 @@ def main() -> None:
             l_ttft_med,
             g_ttft_med,
             "32 prompt tokens (token-by-token prefill) + 255 decode steps",
-            f"fa={args.flash_attn}, 32 prompt prefill + 255 decode steps",
+            f"fa={args.flash_attn}, GPU backend greedy sampler, 32 prompt prefill + 255 decode steps",
         )
         if args.pp_len > 0:
             _append_pair_rows(

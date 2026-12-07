@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import math
+import mmap
 from ctypes import (
     POINTER,
     Structure,
@@ -294,10 +295,41 @@ class GiggleEngine:
 
         self.config = cfg.to_dict()
         self._load_tensors(reader, num_layers, arch, head_dim, rope_base)
+        mm = getattr(getattr(reader, "data", None), "base", None)
+        if isinstance(mm, mmap.mmap) and hasattr(mm, "madvise"):
+            try:
+                mm.madvise(mmap.MADV_DONTNEED)
+            except OSError:
+                pass
+        del reader
 
         ok = self._lib.giggle_finalize_model(self._handle)
         if not ok:
             raise RuntimeError("Failed to finalize Giggle Engine model setup")
+
+    @staticmethod
+    def _dequantize_tensor_f16(t: gguf.ReaderTensor) -> np.ndarray:
+        """Dequantize a GGUF tensor to contiguous float16 without large FP32 temporaries."""
+        t_type = int(t.tensor_type)
+        if t_type == 0:
+            return np.ascontiguousarray(t.data.astype(np.float16))
+        if t_type == 1:
+            return np.ascontiguousarray(t.data)
+
+        chunk_rows = 8192
+        if t.data.ndim == 2 and len(t.shape) == 2 and t.data.shape[0] > chunk_rows:
+            rows = int(t.data.shape[0])
+            cols = int(t.shape[0])
+            out = np.empty((rows, cols), dtype=np.float16)
+            for r0 in range(0, rows, chunk_rows):
+                r1 = min(r0 + chunk_rows, rows)
+                deq = gguf.quants.dequantize(t.data[r0:r1], t.tensor_type)
+                out[r0:r1] = deq.astype(np.float16, copy=False)
+                del deq
+            return out
+
+        deq = gguf.quants.dequantize(t.data, t.tensor_type)
+        return np.ascontiguousarray(deq.astype(np.float16))
 
     def _load_tensors(
         self,
@@ -309,8 +341,9 @@ class GiggleEngine:
     ) -> None:
         """Upload model tensors to the GPU pool one by one without holding host copies."""
         has_rope_freqs = False
+        mm = getattr(getattr(reader, "data", None), "base", None)
 
-        for t in reader.tensors:
+        for idx, t in enumerate(reader.tensors):
             name = t.name
 
             if name.startswith("blk."):
@@ -342,37 +375,20 @@ class GiggleEngine:
                 continue
 
             if self.precision == "f16":
-                if t_type == 0:
-                    data_f16 = np.ascontiguousarray(t.data.astype(np.float16))
-                elif t_type == 1:
-                    data_f16 = np.ascontiguousarray(t.data)
-                else:
-                    deq = gguf.quants.dequantize(t.data, t.tensor_type)
-                    data_f16 = np.ascontiguousarray(deq.astype(np.float16))
-
-                data_ptr = data_f16.ctypes.data
-                data_bytes = data_f16.nbytes
-                actual_type = 1
+                data_f16 = self._dequantize_tensor_f16(t)
                 self._lib.giggle_set_tensor(
                     self._handle,
                     name.encode("utf-8"),
-                    c_int32(actual_type),
-                    c_void_p(data_ptr),
-                    c_size_t(data_bytes),
+                    c_int32(1),
+                    c_void_p(data_f16.ctypes.data),
+                    c_size_t(data_f16.nbytes),
                     shape_arr,
                     c_int32(len(shape)),
                 )
                 del data_f16
             else:
                 if name == "token_embd.weight" or t_type in (0, 1):
-                    if t_type == 0:
-                        data_f16 = np.ascontiguousarray(t.data.astype(np.float16))
-                    elif t_type == 1:
-                        data_f16 = np.ascontiguousarray(t.data)
-                    else:
-                        deq = gguf.quants.dequantize(t.data, t.tensor_type)
-                        data_f16 = np.ascontiguousarray(deq.astype(np.float16))
-
+                    data_f16 = self._dequantize_tensor_f16(t)
                     self._lib.giggle_set_tensor(
                         self._handle,
                         name.encode("utf-8"),
@@ -396,8 +412,7 @@ class GiggleEngine:
                     )
                     del raw_data
                 else:
-                    deq = gguf.quants.dequantize(t.data, t.tensor_type)
-                    data_f16 = np.ascontiguousarray(deq.astype(np.float16))
+                    data_f16 = self._dequantize_tensor_f16(t)
                     self._lib.giggle_set_tensor(
                         self._handle,
                         name.encode("utf-8"),
@@ -408,6 +423,12 @@ class GiggleEngine:
                         c_int32(len(shape)),
                     )
                     del data_f16
+
+            if idx > 0 and idx % 40 == 0 and isinstance(mm, mmap.mmap) and hasattr(mm, "madvise"):
+                try:
+                    mm.madvise(mmap.MADV_DONTNEED)
+                except OSError:
+                    pass
 
         if not has_rope_freqs:
             scaling_type = str(_get_field(reader, f"{arch}.rope.scaling.type", "")).lower()

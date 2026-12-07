@@ -331,9 +331,9 @@ static int run_vram(const CommonArgs & a) {
     cudaDeviceSynchronize();
     cudaMemGetInfo(&after_run_free, &total);
 
-    llama_sampler_free(smpl);
     llama_batch_ext_free(batch);
     llama_free(ctx);
+    llama_sampler_free(smpl);
     llama_model_free(model);
 
     cudaDeviceSynchronize();
@@ -374,6 +374,12 @@ static int run_bench(const CommonArgs & a) {
         return 1;
     }
 
+    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    sparams.no_perf = true;
+    llama_sampler * smpl = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    llama_sampler_seq_config sampler_cfg = { 0, smpl };
+
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = a.n_ctx;
     cparams.n_batch = a.n_batch;
@@ -382,16 +388,18 @@ static int run_bench(const CommonArgs & a) {
     cparams.n_threads_batch = a.n_threads;
     cparams.flash_attn_type = parse_flash_attn(a.flash_attn);
     cparams.no_perf = true;
+    cparams.samplers = &sampler_cfg;
+    cparams.n_samplers = 1;
 
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
         fprintf(stderr, "Failed to init context\n");
+        llama_sampler_free(smpl);
         llama_model_free(model);
         return 1;
     }
 
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
-    llama_sampler * smpl = llama_sampler_init_greedy();
     llama_memory_t mem = llama_get_memory(ctx);
 
     std::vector<llama_token> prompt(static_cast<size_t>(a.prompt_len));
@@ -505,9 +513,9 @@ static int run_bench(const CommonArgs & a) {
         }
     }
 
-    llama_sampler_free(smpl);
     llama_batch_ext_free(batch);
     llama_free(ctx);
+    llama_sampler_free(smpl);
     llama_model_free(model);
 
     auto print_vec = [](const std::vector<double> & v) {

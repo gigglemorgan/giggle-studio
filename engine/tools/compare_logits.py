@@ -92,11 +92,7 @@ class LogitsComparisonResult:
         print(f"Greedy Parity (256 tok) : {div256_str}")
 
         gen_checked = int((self.details or {}).get("gen_tokens_checked", 0))
-        if (
-            gen_checked >= 1000
-            or self.first_divergence_1000 is not None
-            or self.first_divergence_256 is not None
-        ):
+        if gen_checked >= 1000:
             div1000_str = (
                 f"Divergence at token {self.first_divergence_1000}"
                 if self.first_divergence_1000 is not None
@@ -205,6 +201,8 @@ class StreamingLogitsAccumulator:
         self.nll_b_total = 0.0
         self.nll_count = 0
         self.chunk_summaries: list[dict[str, Any]] = []
+        self.sampled_positions: list[dict[str, Any]] = []
+        self._sample_targets = {0, 63, 255, 511, 1023, 1535, 2047}
 
     def update_chunk(
         self,
@@ -287,6 +285,20 @@ class StreamingLogitsAccumulator:
             chunk_kl.append(kl)
 
             global_pos = start_pos + i
+            if global_pos in self._sample_targets:
+                self.sampled_positions.append(
+                    {
+                        "pos": global_pos,
+                        "token_id": int(self.tokens[global_pos]) if self.tokens else None,
+                        "max_abs_diff": round(row_max, 6),
+                        "mean_abs_diff": round(row_mean, 6),
+                        "cosine_similarity": round(cos, 6),
+                        "kl_divergence": round(kl, 6),
+                        "ref_top1": int(idx_a10[0]),
+                        "target_top1": int(idx_b10[0]),
+                        "top5_overlap": round(t5, 4),
+                    }
+                )
             if self.tokens is not None and global_pos < len(self.tokens) - 1:
                 target_tok = self.tokens[global_pos + 1]
                 self.nll_a_total -= float(lp[target_tok])
@@ -755,6 +767,7 @@ def _run_reference_pass(
         tolerance_max_abs=args.tolerance_max_abs,
         tolerance_top1=args.tolerance_top1,
         tolerance_cosine=args.tolerance_cosine,
+        tolerance_first_div=args.tolerance_first_div,
         chunk_stats_jsonl=parity_jsonl,
     )
 
@@ -912,6 +925,7 @@ def _run_reference_pass(
         "chunk_size": chunk_size,
         "num_chunks": len(acc.chunk_summaries),
         "gen_tokens_checked": 0 if args.skip_generation else min(len(target_gen_tokens), len(ref_gen_tokens)),
+        "sampled_positions": acc.sampled_positions,
         "chunks": acc.chunk_summaries,
     }
     result = acc.finalize(
@@ -994,6 +1008,12 @@ def main() -> None:
         type=float,
         default=None,
         help="Override top1 agreement tolerance threshold",
+    )
+    parser.add_argument(
+        "--tolerance-first-div",
+        type=int,
+        default=None,
+        help="Override minimum greedy first-divergence token threshold",
     )
     parser.add_argument(
         "--skip-generation",

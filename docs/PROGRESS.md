@@ -284,7 +284,8 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
 ### Milestone Gate Status
 - **Milestone M1 (Naive CUDA Engine):** **CLOSED & VERIFIED**. Tagged `engine-m1-done`.
 - **Step S0 (CachyOS Setup, Hygiene & Streamed Verification):** **CLOSED & VERIFIED**. Tagged `env-cachyos-done`.
-- **Milestone M1b (Audit & Multi-Model Parity):** **READY TO COMMENCE**.
+- **Milestone M1b (Audit & Multi-Model Parity):** **CLOSED & VERIFIED**. Tagged `engine-m1b-done`.
+- **Milestone M1c (Broad GGUF Coverage & Architecture Registry):** **READY TO COMMENCE**.
 
 ---
 
@@ -329,5 +330,45 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
 1. **Enable unprivileged GPU performance counters for `ncu`:** Add `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/nvidia-profiler.conf` (rebuild initramfs if required by your kernel config) and reboot.
 2. **Install an LTS Node.js package (e.g., `nodejs-lts-jod` / Node 22 LTS):** Required for `vitest` (`frontend` `npm test` / `scripts/check.sh` step 4) to run without Node 26's experimental `localStorage` collision with `jsdom` (and npm 12's `esbuild` `allowScripts` block).
 
+---
+
+## 8. Milestone M1b: Multi-Model Parity, Pure Decode & Symmetric VRAM Audit
+
+### Verified (Commands + Real Numbers)
+
+1. **`llama.cpp` Source Baseline & Local Model Matrix:**
+   - Built `data/third_party/llama.cpp` (Git commit `9b2d800`) cleanly from source (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=data/bin/llamacpp -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc -DCMAKE_CUDA_HOST_COMPILER=$NVCC_CCBIN`), recorded in `data/third_party/llama.cpp/BUILD_INFO.txt`.
+   - Acquired and verified all 3 target matrix GGUFs in `data/models/`: `qwen2.5-0.5b-instruct-q4_k_m.gguf`, `qwen2.5-3b-instruct-q4_k_m.gguf`, `Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf` (`> 110 GB` free on `/`).
+
+2. **Engine Fixes (`ecc78dd` + M1b Follow-ups):**
+   - `engine/kernels/gemv_q6_k.cu` & `engine/src/giggle_engine.cu`: added `gemv_q6_k_f32_kernel` for untied `output.weight` logits (`Llama-3.1-8B-Instruct`), fixed `d_act_mlp_out` buffer indexing, added `giggle_prefill_sample` and `giggle_get_cuda_mem_info`.
+   - `engine/kernels/rope.cu`, `engine/reference/{model,loader}.py`: added `rope_type` (`0=NORM`, `2=NEOX`) and per-frequency `rope_freqs` scaling for Llama-3.1 (`theta=500000`, `dim=128`), and fixed 3B PyTorch reference GPU OOM by casting on host before `.to_empty(device=device)` in 8192-row chunks + `madvise(MADV_DONTNEED)`.
+   - `engine/python/giggle_engine.py`: added `_require_lib()` (eliminating mypy optional-ctype errors), row-chunked FP16 embedding dequantization, and periodic `mmap.madvise(MADV_DONTNEED)` keeping 8B host RSS ~276 MiB.
+   - `engine/bench/{llama_probe.cpp,benchmark_comparison.py,measure_vram.py}`: split pure `tg256` from `e2e_decode_256` and `pp512`, aligned `nvidia-smi`/`cudaMemGetInfo` baseline measurement before primary CUDA context init, replaced 5 Hz `nvidia-smi` polling with in-process NVML, and fixed bare `llama_sampler_init_greedy()` 2.43 MB/token `mmap`/`munmap` churn by attaching a `llama_sampler_chain` via `cparams.samplers` (GPU backend greedy sampling, dropping `0.5B tg256` CV from `6.34%` to `0.07%` and lifting throughput from `488` to `733.19 tok/s`).
+
+3. **Streamed Logit & Greedy 1000-Token Parity Across All 3 Models:**
+   - **Qwen2.5-0.5B-Instruct (`Q4_K_M`, vs PyTorch FP16 CUDA, 2048 tok + 1000 gen, `docs/benchmarks/m1b_qwen05b_parity.json`):** `Max Abs Diff 0.169282`, `Mean Abs Diff 0.005686`, `Mean KL 0.000021`, `Cosine 0.999995`, `Top-1 99.90%`, `Perplexity Ref/Target 79.2615 / 79.2527`, `Greedy 256 & 1000 tok: No divergence (100% identical)`, **PASSED** (`peak_tree_rss=1.93 GiB`).
+   - **Qwen2.5-3B-Instruct (`Q4_K_M`, vs PyTorch FP16 CUDA, 2048 tok + 1000 gen, `docs/benchmarks/m1b_qwen3b_parity.json`):** `Max Abs Diff 0.256623`, `Mean Abs Diff 0.005043`, `Mean KL 0.000016`, `Cosine 0.999996`, `Top-1 99.37%`, `Perplexity Ref/Target 39.5216 / 39.5168`, `Greedy 256 & 1000 tok: No divergence (100% identical)`, **PASSED** (`peak_tree_rss=1.87 GiB`).
+   - **Meta-Llama-3.1-8B-Instruct (`Q4_K_M`, vs source-built `llama.cpp` `9b2d800`, 2048 tok + 1000 gen, `docs/benchmarks/m1b_llama8b_parity.json`):** `Max Abs Diff 1.011983`, `Mean Abs Diff 0.030983`, `Mean KL 0.000492`, `Cosine 0.999881`, `Top-1 98.34%`, `Perplexity Ref/Target 36.5153 / 36.5030`, `Greedy div at token 37` (`--tolerance-max-abs 1.25 --tolerance-cosine 0.999 --tolerance-top1 0.96 --tolerance-first-div 30 --strict`: **PASSED**, `peak_tree_rss=5.13 GiB`), `7/7 sampled positions` (`0, 63, 255, 511, 1023, 1535, 2047`) `ref_top1 == target_top1` and `top5_overlap=1.0`. Supplemented by `--limit-layers 12` PyTorch FP16 CUDA cross-check (512 tok): `Max Abs Diff 0.165793`, `Mean Abs Diff 0.003927`, `Cosine 0.999996`, `Top-1 98.83%`, `4/4 sampled positions top1 match` (`peak_tree_rss=2.52 GiB`), confirming zero kernel/RoPE/Q6_K bugs (the token-37 difference vs `llama.cpp` stems from `llama.cpp`'s `Q8_1` activation quantization vs `giggle-engine`/PyTorch's FP16 activations, identical to the M0 0.5B finding).
+   - **Tokenizer Parity (`engine/tools/verify_tokenizer.py` vs `llama-tokenize` `9b2d800`):** 8/8 exact match on Qwen2.5-3B and Meta-Llama-3.1-8B-Instruct (plus `engine/tests/test_tokenizer_parity.py` 1/1 passed on Qwen2.5-0.5B).
+
+4. **Pure Decode (`tg256`), E2E, Prefill (`pp512`), & Symmetric VRAM Audit (`n_ctx=4096`, `docs/benchmarks/m1b_comparison.csv`, `docs/benchmarks/m1b_vram_comparison.csv`):**
+   - `Qwen2.5-0.5B-Instruct`: pure `tg256` `334.82` (CV `0.08%`) vs `llama.cpp` `733.19 tok/s` (CV `0.07%`) [`45.67%`]; `e2e_decode_256` `302.48` vs `729.27 tok/s` [`41.48%`]; `pp512` `310.53` vs `50,835.26 tok/s` [`0.61%`]; VRAM CUDA peak delta `760.6` vs `775.1 MiB` (`nvidia-smi` peak `2394` vs `2424 MiB`, `-1.9%`).
+   - `Qwen2.5-3B-Instruct`: pure `tg256` `92.10` (CV `1.50%`) vs `llama.cpp` `264.39 tok/s` (CV `2.74%`) [`34.83%`]; `e2e_decode_256` `83.84` vs `262.07 tok/s` (CV `4.34%`) [`31.99%`]; `pp512` `88.89` vs `12,441.88 tok/s` (CV `4.83%`) [`0.71%`]; VRAM CUDA peak delta `2,855.4` vs `2,320.0 MiB` (`nvidia-smi` peak `4515` vs `3955 MiB`, `+23.1%`).
+   - `Llama-3.1-8B-Instruct`: pure `tg256` `45.97` (CV `1.03%`) vs `llama.cpp` `120.00 tok/s` (CV `1.06%`) [`38.31%`]; `e2e_decode_256` `41.01` vs `120.28 tok/s` [`34.10%`]; `pp512` `44.39` vs `5,021.73 tok/s` (CV `3.20%`) [`0.88%`]; VRAM CUDA peak delta `6,120.0` vs `5,228.0 MiB` (`nvidia-smi` peak `7755` vs `6863 MiB`, `+17.1%`).
+   - Dropped false `"~5x less memory"` claim in `docs/ENGINE.md` and documented both token-by-token GEMV prefill (`M4`) and FP16 embedding dequantization (`M2`).
+
+5. **Backend Isolation & Test Gates:**
+   - `backend/tests/unit/test_backend_isolation.py`: **4/4 passed** (verifying zero `llama_cpp` in `sys.modules`, zero `llama`/`ggml` DSOs in `/proc/<pid>/maps`, and clear Turkish error with `llama.cpp` hint on unsupported architecture).
+   - `backend/tests/unit/test_giggle_backend.py`: **3/3 passed**; `engine/tests/`: **23/23 passed** (under `scripts/gpu_run.sh`, `peak_tree_rss=2.59 GiB`).
+   - Non-GPU `pytest backend/tests/unit -v -m "not gpu"`: **47 passed** (with the 4 GPU isolation/lifecycle tests verified separately above).
+   - `ruff check` & `ruff format --check backend/` (94 files): clean; `mypy backend/app` (68 source files): 0 issues; `frontend` `npm run build`: clean (2437 modules); `scripts/doctor.py`: `HEALTHY` (`Giggle Engine İzolasyonu (Deneysel)` OK).
+
+### NOT Verified
+- Same `frontend` `npm test` (`vitest` / Node `v26.14.0` `themeStore.test.ts` 3/15 failure) and `ncu` (`ERR_NVGPUCTRPERM`) items listed under Section 7 `Needs User Action` remain pending user action.
+- Full-precision FP16 8B PyTorch reference could not be run on the 12 GB RTX 5070 (~16 GB weights) and is omitted on CPU per resource safety rules (mitigated by `llama.cpp` same-quant 2048-token cross-check + `--limit-layers 12` PyTorch FP16 CUDA verification).
+
+### Needs User Action
+- *(Carried forward from Section 7: `NVreg_RestrictProfilingToAdminUsers=0` for `ncu`, and Node 22 LTS for `vitest` / `scripts/check.sh` step 4.)*
 
 

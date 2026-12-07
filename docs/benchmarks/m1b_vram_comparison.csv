@@ -1,0 +1,7 @@
+timestamp,model_name,backend,n_ctx,total_vram_mb,smi_baseline_mb,smi_after_load_mb,smi_peak_mb,smi_after_unload_mb,smi_peak_delta_mb,cuda_baseline_used_mb,cuda_load_delta_mb,cuda_peak_delta_mb,cuda_peak_total_used_mb,cuda_unload_residual_mb,engine_internal_pool_mb
+2026-12-07 22:26:28,qwen2.5-0.5b-instruct-q4_k_m.gguf,giggle-engine,4096,11831.38,1463.0,2394.0,2394.0,1626.0,931.0,1632.94,760.56,760.56,2393.5,-7.44,681.84
+2026-12-07 22:26:31,qwen2.5-0.5b-instruct-q4_k_m.gguf,llama.cpp,4096,11831.38,1467.0,2221.94,2424.0,1492.0,957.0,1638.38,754.94,775.06,2413.44,43.06,
+2026-12-07 22:26:49,qwen2.5-3b-instruct-q4_k_m.gguf,giggle-engine,4096,11831.38,1489.0,4515.0,4515.0,1635.0,3026.0,1658.75,2855.44,2855.44,4514.19,-24.56,2572.52
+2026-12-07 22:26:52,qwen2.5-3b-instruct-q4_k_m.gguf,llama.cpp,4096,11831.38,1465.0,3765.0,3955.0,1465.0,2490.0,1634.19,2300.0,2320.0,3954.19,20.0,
+2026-12-07 22:27:17,Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,giggle-engine,4096,11831.38,1465.0,7755.0,7755.0,1635.0,6290.0,1634.19,6120.0,6120.0,7754.19,0.0,5917.59
+2026-12-07 22:27:23,Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,llama.cpp,4096,11831.38,1465.0,6671.0,6863.0,1465.0,5398.0,1634.19,5206.0,5228.0,6862.19,20.0,

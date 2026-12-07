@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import logging
+import mmap
 from pathlib import Path
 from typing import Any
 
@@ -163,6 +164,15 @@ def load_reference_model(
         except OSError:
             pass
 
+    reader_mm = getattr(getattr(reader, "data", None), "base", None)
+
+    def _madvise_dontneed(mm_obj: Any) -> None:
+        if isinstance(mm_obj, mmap.mmap) and hasattr(mm_obj, "madvise"):
+            try:
+                mm_obj.madvise(mmap.MADV_DONTNEED)
+            except OSError:
+                pass
+
     def _dequant_chunk(raw_data: Any, tensor_type: int, target_dtype: torch.dtype) -> torch.Tensor:
         if tensor_type == 0:
             arr = raw_data.astype("float32")
@@ -254,6 +264,9 @@ def load_reference_model(
         if down_key in tensor_map:
             _copy_tensor(layer.mlp.down_proj.weight, tensor_map, down_key)
 
+        if i % 4 == 3:
+            _madvise_dontneed(reader_mm)
+
     # Output norm
     if "output_norm.weight" in tensor_map:
         _copy_tensor(model.output_norm.weight, tensor_map, "output_norm.weight")
@@ -264,7 +277,7 @@ def load_reference_model(
     else:
         model.output.weight.data.copy_(model.token_embd.weight.data)
 
-    del tensor_map, reader
+    del tensor_map, reader, reader_mm
     gc.collect()
     _release_host_memory()
     model.eval()
