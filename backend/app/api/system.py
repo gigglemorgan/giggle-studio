@@ -109,7 +109,7 @@ async def run_doctor_diagnostics() -> dict[str, Any]:
             "fix": None
             if nvcc_ok
             else "Giggle Engine için CUDA Toolkit >= 12.8 gereklidir (RTX 5070 Blackwell sm_120 mimarisi). "
-            "CUDA_HOME ortam değişkenini ayarlayın (örn. CUDA_HOME=/usr/local/cuda-13.0) veya CUDA Toolkit 12.8+ kurun.",
+            "CUDA_HOME ortam değişkenini ayarlayın (örn. CUDA_HOME=/opt/cuda veya /usr/local/cuda) veya CUDA Toolkit 12.8+ kurun.",
         }
     )
 
@@ -135,7 +135,7 @@ async def run_doctor_diagnostics() -> dict[str, Any]:
             "target": "/usr/bin/bwrap",
             "measured": bwrap_path or "Yok",
             "status": "pass" if bwrap_path else "warn",
-            "fix": "sudo apt install bubblewrap komutu ile bwrap yükleyebilirsiniz."
+            "fix": "Dağıtımınıza göre bubblewrap paketini yükleyin (Arch/CachyOS: sudo pacman -S bubblewrap | Ubuntu/Debian: sudo apt install bubblewrap | Fedora: sudo dnf install bubblewrap)."
             if not bwrap_path
             else None,
         }

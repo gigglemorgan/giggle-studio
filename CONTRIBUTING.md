@@ -7,7 +7,7 @@ Thank you for your interest in contributing to Giggle Studio! We welcome contrib
 ## 1. Development Environment Setup
 
 1. **Prerequisites:**
-   - Linux (tested on Pop!_OS / Ubuntu 24.04+)
+   - Linux (tested on CachyOS / Arch Linux, Ubuntu 24.04+, Fedora)
    - Python 3.11 or 3.12
    - Node.js >= 20 and npm
    - NVIDIA GPU with CUDA drivers (optional for CPU-only dev/test, required for inference/training)

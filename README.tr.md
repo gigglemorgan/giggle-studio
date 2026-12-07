@@ -3,7 +3,7 @@
 [![Lisans: Apache-2.0](https://img.shields.io/badge/Lisans-Apache_2.0-blue.svg)](LICENSE)
 [![Durum: Alfa](https://img.shields.io/badge/Durum-Alfa_0.1.0-orange.svg)](CHANGELOG.md)
 [![Python: 3.11+](https://img.shields.io/badge/Python-3.11_|_3.12-blue.svg)](pyproject.toml)
-[![Platform: Linux](https://img.shields.io/badge/Platform-Linux_(Pop!_OS/Ubuntu)-green.svg)](docs/PLAN.md)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux_(CachyOS/Arch/Ubuntu)-green.svg)](docs/PLAN.md)
 
 > **Giggle Studio**, açık ağırlıklı büyük dil modellerini (LLM) yerel bilgisayarınızda çalıştırmanızı, modellerle sohbet etmenizi, kod yazmanızı, otonom agent süreçleri yürütmenizi, LoRA/QLoRA ile ince ayar (fine-tuning) yapmanızı ve yapay zeka destekli savunma amaçlı tersine mühendislik analizleri gerçekleştirmenizi sağlayan yerel öncelikli, açık kaynaklı bir stüdyodur.
 
@@ -15,6 +15,7 @@
 | :--- | :--- | :---: |
 | **Çıkarım Motoru (Inference)** | OS düzeyinde bellek iadesi sağlayan süpervizörlü bağımsız işçi süreci | Implemented |
 | | `llama.cpp` ile GGUF model çalıştırma (CUDA sm_120 ve CPU yedekleme) | Implemented |
+| | Yerel `giggle-engine` CUDA çıkarım motoru (`sm_120`, deneysel) | Planned |
 | | OpenAI uyumlu `/v1/chat/completions` uç noktası | Implemented |
 | | Hugging Face Transformers ve `bitsandbytes` ile Safetensors çalıştırma | Planned |
 | **Yerleşim & Offload** | Katman katman VRAM/RAM tahminleyicisi ve interaktif yerleşim paneli | Implemented |
@@ -54,7 +55,7 @@ Giggle Studio, özellikle 12 GB VRAM ve 16 GB RAM sınırlarına sahip modern do
 
 | Bileşen | Geliştirme Yapılan Sistem | Desteklenen Asgari |
 | :--- | :--- | :--- |
-| **İşletim Sistemi** | Pop!_OS 24.04 (Linux x86_64) | Linux (çekirdek >= 5.15) ve bubblewrap |
+| **İşletim Sistemi** | CachyOS (Arch Linux x86_64) | Linux (çekirdek >= 5.15) ve bubblewrap |
 | **Ekran Kartı (GPU)** | NVIDIA GeForce RTX 5070 (12 GB VRAM, sm_120) | NVIDIA GPU (8 GB+ VRAM) veya CPU yedekleme |
 | **İşlemci (CPU)** | Intel Core i5-10400F (6 Çekirdek / 12 İzlek) | AVX2 destekli 4 çekirdekli x86_64 |
 | **Sistem Belleği (RAM)** | 16 GB DDR4 | 16 GB önerilir (%85 tavan koruması) |

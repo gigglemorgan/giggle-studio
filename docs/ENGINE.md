@@ -1,6 +1,6 @@
 # Giggle Engine (`giggle-engine`)
 
-Giggle Engine is Giggle Studio's proprietary high-performance LLM inference engine, purpose-built and micro-optimized for **NVIDIA GeForce RTX 5070 (Blackwell `sm_120`, 12 GB VRAM)**.
+Giggle Engine is Giggle Studio's open-source (Apache-2.0) high-performance LLM inference engine, purpose-built and optimized for **NVIDIA GeForce RTX 5070 (Blackwell `sm_120`, 12 GB VRAM)** (experimental).
 
 ---
 

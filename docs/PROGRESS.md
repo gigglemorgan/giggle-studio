@@ -22,19 +22,21 @@
 | **Phase 7** | Frontend Visual Redesign (Linear/Raycast Design System, Polish, Tokens, Tests) | **Completed** | Full visual overhaul to dark graphite `#0B0E15` + Electric Lime `#D4FF00` accent, self-hosted Inter & JetBrains Mono, code-split bundles (index 61 kB), 10/10 Vitest store/UI unit tests, 3/3 Playwright smoke tests, 20 visual screenshots in `docs/screenshots/`, and `scripts/check.sh` clean pass. |
 | **Engine M0** | Giggle Engine Ground Truth (PyTorch reference, baseline benchmark, logits parity) | **Completed** | PyTorch reference model for Qwen2/Llama3, GGUF loader with dequantization, logits comparison tool ($\ge 99.9\%$ cosine similarity, 100% top-1 agreement), tokenizer parity (100% on 8 test cases), llama.cpp baseline benchmark recorded under GPU lock. Tagged `engine-m0-done`. |
 | **Engine M1** | Naive CUDA Engine (FP16, Q8_0, Q5_0, Q4_K, Q6_K, supervisor backend integration) | **Completed** | Native mixed quant GEMV kernels, logits parity on 2048 tokens (Cosine 0.999994, Top-1 99.95%, Greedy 256 tok 100% identical), 271.5 tok/s decode, 657.8 MB VRAM footprint, supervisor IPC streaming. Tagged `engine-m1-done`. |
+| **Step S0** | CachyOS Toolchain, Memguard, Distro Scripts, Contributor Review, M1 Re-verification | **Completed** | CUDA 13.5 (`sm_120`, GCC 16.2.1), `libgiggle_engine.so` rebuilt, `memguard.py` + `gpu_run.sh`, 48/48 backend + 22/22 engine tests, 0.5B streamed parity (`Cosine 0.999995`, `peak_tree_rss=3.22 GiB`), contributor audit clean. Tagged `env-cachyos-done`. |
 
 ---
 
 ## 2. Verified Hardware & Environmental Baseline
 
-- **OS:** Pop!_OS 24.04 LTS (Linux x86_64, Kernel 6.12+)
+- **Current OS:** CachyOS (Arch Linux x86_64, `linux-cachyos` kernel, Secure Boot enabled, btrfs + snapper; previously developed on Pop!_OS 24.04 LTS)
 - **CPU:** Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz (6 physical cores, 12 threads, AVX2 enabled)
-- **RAM:** 15.8 GiB Total (16 GB physical), 8.0 GiB available, 23 GiB Swap
-- **Primary GPU:** NVIDIA GeForce RTX 5070 12GB VRAM (Blackwell sm_120, Driver: 595.104.02, CUDA 13.2 support reported by driver)
+- **RAM:** 15.5 GiB Total (16 GB physical), ~8 GiB available at idle, 39-40 GiB zram/swap
+- **Primary GPU:** NVIDIA GeForce RTX 5070 12GB VRAM (Blackwell `sm_120`, Driver: `620.85.02`, CUDA UMD `13.5`)
+- **CUDA Toolkit:** CUDA 13.5 (`nvcc` `V13.5.37`) at `/opt/cuda` (`NVCC_CCBIN=/usr/bin/g++`, GCC `16.2.1`)
 - **GPU Pinning:** NVML-based detection resolves NVIDIA RTX 5070 index and injects `CUDA_VISIBLE_DEVICES=0` into all worker environments
 - **Sandbox Primitives:** `/usr/bin/bwrap` and `/usr/bin/unshare` verified present and operational.
-- **Node.js:** v22.23.3, npm: 10.9.9
-- **Python:** 3.12.3 with virtual environment in `.venv/`.
+- **Node.js:** v26.14.0, npm: 12.2.3 (Vitest `themeStore.test.ts` hits Node 26 `--localstorage-file` incompatibility; Node LTS requested under Needs User Action)
+- **Python:** 3.12.16 managed via `uv venv --python 3.12` in `.venv/`.
 
 ---
 
@@ -134,7 +136,7 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
 > giggle-studio-ui@0.1.0 test
 > vitest run
 
- RUN  v2.1.9 /home/sedat/giggle-studio/frontend
+ RUN  v2.1.9 frontend
 
  ✓ src/test/themeStore.test.ts (3)
  ✓ src/test/toastStore.test.ts (2)
@@ -281,6 +283,51 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
 
 ### Milestone Gate Status
 - **Milestone M1 (Naive CUDA Engine):** **CLOSED & VERIFIED**. Tagged `engine-m1-done`.
-- **Milestone M2 (Decode Optimization):** **READY TO COMMENCE**.
+- **Step S0 (CachyOS Setup, Hygiene & Streamed Verification):** **CLOSED & VERIFIED**. Tagged `env-cachyos-done`.
+- **Milestone M1b (Audit & Multi-Model Parity):** **READY TO COMMENCE**.
+
+---
+
+## 7. Step S0: CachyOS Toolchain, Hygiene, Resource Safety & Contributor Audit
+
+### Verified (Commands + Real Numbers)
+
+1. **Toolchain & `sm_120` Compile-and-Run Verification:**
+   - `CUDA_HOME=/opt/cuda`, `NVCC_CCBIN=/usr/bin/g++` (GCC `16.2.1 20261122`), `nvcc --version`: `Cuda compilation tools, release 13.5, V13.5.37`.
+   - `nvidia-smi`: `NVIDIA-SMI 620.85.02`, `CUDA UMD Version: 13.5`, `NVIDIA GeForce RTX 5070` (`12227MiB` total).
+   - Minimal vector addition kernel compiled with `-arch=sm_120 -ccbin "$NVCC_CCBIN"` and executed under `flock /tmp/giggle-gpu.lock`: `Device: NVIDIA GeForce RTX 5070 (sm_120), vecAdd ok=1`.
+   - Engine shared library built cleanly (`cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCMAKE_CUDA_HOST_COMPILER="$NVCC_CCBIN"` + `nice -n 10 cmake --build engine/build -j 2`): `engine/build/libgiggle_engine.so` (1.3 MB).
+
+2. **Resource Safety (`scripts/memguard.py` + `scripts/gpu_run.sh`) & Streamed Parity (`engine/tools/compare_logits.py`):**
+   - Created `scripts/memguard.py` (`psutil` process-tree RSS watchdog: 6.0 GiB RSS ceiling, 2.0 GiB runtime `MemAvailable` floor, 4.0 GiB pre-start `MemAvailable` gate with one-line RAM summary).
+   - Updated `scripts/gpu_run.sh` to source `~/.giggle-env.sh` when `NVCC_CCBIN`/`CUDA_HOME` are unset, check GPU and RAM idle state, preserve `flock /tmp/giggle-gpu.lock`, and wrap execution in `scripts/memguard.py`.
+   - Rewrote `engine/tools/compare_logits.py` to stream 64-position chunks in two sequential unloaded passes (engine pass writes chunks & greedy tokens to disk and unloads; reference pass loads afterward, computes incremental max/mean abs diff, KL, cosine, top-k, and perplexity per chunk, writes chunk JSONL stats, and frees buffers).
+   - Fixed FP16 numerical instability in `engine/reference/model.py` (`RMSNorm`, `RotaryEmbedding`, and attention scores computed in FP32) and updated `engine/reference/loader.py` to instantiate on `meta` device and transfer layer-by-layer so host RAM stays minimal.
+   - Streamed 0.5B parity (`PYTHONPATH=. ./scripts/gpu_run.sh .venv/bin/python engine/tools/compare_logits.py --model data/models/qwen2.5-0.5b-instruct-q4_k_m.gguf --engine giggle-engine --ref-backend pytorch --tokens-count 2048 --gen-tokens 256 --quant-type Q4_K_M --chunk-size 64 --output-json docs/benchmarks/s0_qwen05b_parity.json --strict`):
+     - **PASSED**, `Max Abs Diff: 0.169282`, `Mean Abs Diff: 0.005686`, `Mean KL: 0.000021`, `Cosine Similarity: 0.999995`, `Top-1 Agreement: 99.90%`, `Perplexity (Ref/Target): 79.2615 / 79.2527`, `Greedy Parity (256 tok): No divergence (100% identical)`, `peak_tree_rss=3.22 GiB`.
+
+3. **Distro-Aware Scripts, Frontend Fix & Test Suites:**
+   - Updated `scripts/setup.sh`, `scripts/run.sh`, `scripts/build_llamacpp.sh`, `scripts/dev.sh`, `scripts/check.sh` for `#!/usr/bin/env bash`, `~/.giggle-env.sh` sourcing, `uv venv --python 3.12`, and Arch/Debian/Fedora package hints.
+   - Fixed `pyproject.toml` (`project.dependencies` was nested under `[project.urls]`), `.gitignore` (anchored `/lib/` and `/lib64/` so `frontend/src/lib/api.ts` is tracked), and `README.md`/`README.tr.md`/`CONTRIBUTING.md`/`docs/ENGINE.md`/`backend/app/inference/giggle_backend.py`/`engine/bench/benchmark_llama_cpp.py` (OS refs, removed `proprietary`, removed personal paths/prebuilt binary paths).
+   - Restored standalone `engine/python/tokenizer.py` (`GiggleTokenizer`, zero `llama_cpp` dependency) so `GiggleBackend` runs isolated from `llama.cpp`.
+   - `ruff check backend/ engine/python/ engine/tools/ engine/reference/ scripts/memguard.py`: 0 errors; `ruff format --check backend/`: 93 files formatted; `mypy backend/app`: 0 issues in 68 source files.
+   - `./scripts/gpu_run.sh .venv/bin/pytest backend/tests/unit -v -m "not gpu"`: **48/48 passed** (`peak_tree_rss=3.25 GiB`, incl. 3 new `test_memguard.py` tests).
+   - `./scripts/gpu_run.sh .venv/bin/pytest engine/tests/ -v`: **22/22 passed** (`peak_tree_rss=4.67 GiB`).
+   - `cd frontend && npm run build`: Vite production build succeeded (2437 modules).
+
+4. **Contributor & Security Audit:**
+   - `git shortlog -sne --all`: `10 Sedat-gigglemorgan`, `10 gigglemorgan` (both `349550502+gigglemorgan@users.noreply.github.com`), `9 dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>`. All commits on `main` belong exclusively to the owner's noreply address; the 9 `dependabot[bot]` commits exist only on unmerged `origin/dependabot/*` remote branches.
+   - `git log --all --format=%B | grep -iE "co-authored-by|signed-off-by"`: only `Signed-off-by: dependabot[bot] <support@github.com>` on those 9 unmerged remote branches; no `.mailmap` file exists.
+   - GitHub UI contributor listing for `shubh2294`: `shubh2294` does not appear in any commit author, committer, trailer, or object in the local git clone.
+   - Inspected all 9 `dependabot[bot]` commits (`frontend/package.json`, `frontend/package-lock.json`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`) and scanned `backend/`, `engine/`, `scripts/`, `.github/`: zero `preinstall`/`install`/`postinstall` script additions, zero obfuscated code, zero hardcoded secrets, zero unexpected network calls.
+
+### NOT Verified
+- **`frontend` `npm test` (`vitest`):** 12/15 passed, 3/15 failed in `frontend/src/test/themeStore.test.ts` (`TypeError: Cannot read properties of undefined (reading 'clear')` with Node `v26.14.0` experimental WebStorage `--localstorage-file` warning). Cause is Node 26 vs Vitest 2.1.9; left unhacked per instructions, causing `scripts/check.sh` step 4 (`npm test`) to exit non-zero after `ruff`, `mypy`, `pytest`, and `npm run build` pass.
+- **`ncu` (Nsight Compute) profiling:** Failed with `ERR_NVGPUCTRPERM` due to unprivileged GPU performance counter restriction; using `cudaEvent` timing instead.
+
+### Needs User Action
+1. **Enable unprivileged GPU performance counters for `ncu`:** Add `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/nvidia-profiler.conf` (rebuild initramfs if required by your kernel config) and reboot.
+2. **Install an LTS Node.js package (e.g., `nodejs-lts-jod` / Node 22 LTS):** Required for `vitest` (`frontend` `npm test` / `scripts/check.sh` step 4) to run without Node 26's experimental `localStorage` collision with `jsdom` (and npm 12's `esbuild` `allowScripts` block).
+
 
 

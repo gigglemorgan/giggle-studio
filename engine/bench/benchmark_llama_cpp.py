@@ -33,7 +33,6 @@ SRC_LLAMA_DIR = (
     / "build"
     / "bin"
 )
-HERMES_LLAMA_DIR = Path("/home/sedat/.hermes/tools/llamacpp-cuda-11671-linux-x64")
 GPU_RUN_SCRIPT = Path(__file__).resolve().parent.parent.parent / "scripts" / "gpu_run.sh"
 
 
@@ -312,11 +311,12 @@ def main() -> None:
     args = parser.parse_args()
 
     bin_dir = Path(args.bin_dir)
+    if not (bin_dir / "llama-bench").is_file() and (SRC_LLAMA_DIR / "llama-bench").is_file():
+        bin_dir = SRC_LLAMA_DIR
     if not (bin_dir / "llama-bench").is_file():
-        if (SRC_LLAMA_DIR / "llama-bench").is_file():
-            bin_dir = SRC_LLAMA_DIR
-        elif (HERMES_LLAMA_DIR / "llama-bench").is_file():
-            bin_dir = HERMES_LLAMA_DIR
+        raise FileNotFoundError(
+            f"Source-built llama-bench not found in {bin_dir}. Run scripts/build_llamacpp.sh first."
+        )
 
     model_path = str(Path(args.model).resolve())
     model_name = Path(model_path).name

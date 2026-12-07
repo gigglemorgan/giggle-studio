@@ -3,7 +3,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Status: Alpha](https://img.shields.io/badge/Status-Alpha_0.1.0-orange.svg)](CHANGELOG.md)
 [![Python: 3.11+](https://img.shields.io/badge/Python-3.11_|_3.12-blue.svg)](pyproject.toml)
-[![Platform: Linux](https://img.shields.io/badge/Platform-Linux_(Pop!_OS/Ubuntu)-green.svg)](docs/PLAN.md)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux_(CachyOS/Arch/Ubuntu)-green.svg)](docs/PLAN.md)
 
 > **Giggle Studio** is a self-hosted, local-first, privacy-focused open-weight LLM studio, fine-tuning environment, and AI-assisted defensive reverse engineering workbench. It unifies high-performance GGUF and Transformers inference, LoRA/QLoRA training, sandboxed code execution, autonomous agent tooling, and binary analysis in a single polished application.
 
@@ -15,6 +15,7 @@
 | :--- | :--- | :---: |
 | **Inference Engine** | Dedicated supervised worker process with deterministic memory cleanup | Implemented |
 | | GGUF model execution via `llama.cpp` (CUDA sm_120 & CPU fallback) | Implemented |
+| | Native `giggle-engine` CUDA inference backend (`sm_120`, experimental) | Planned |
 | | OpenAI-compatible `/v1/chat/completions` endpoint | Implemented |
 | | Safetensors via Hugging Face Transformers & `bitsandbytes` | Planned |
 | **Placement & Offload** | Interactive layer-by-layer offload planner with VRAM/RAM allocation predictor | Implemented |
@@ -54,7 +55,7 @@ Giggle Studio is engineered specifically to operate reliably on constrained mode
 
 | Component | Developed on | Minimum Supported |
 | :--- | :--- | :--- |
-| **Operating System** | Pop!_OS 24.04 (Linux x86_64) | Linux (kernel >= 5.15) with bubblewrap |
+| **Operating System** | CachyOS (Arch Linux x86_64) | Linux (kernel >= 5.15) with bubblewrap |
 | **GPU** | NVIDIA GeForce RTX 5070 (12 GB VRAM, sm_120) | NVIDIA GPU (8 GB+ VRAM) or CPU fallback |
 | **CPU** | Intel Core i5-10400F (6C / 12T, AVX2) | 4-core x86_64 CPU with AVX2 |
 | **System RAM** | 16 GB DDR4 | 16 GB recommended (never holds duplicate weights) |
