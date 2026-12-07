@@ -44,9 +44,11 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        variance = x.pow(2).mean(dim=-1, keepdim=True)
-        normed = x * torch.rsqrt(variance + self.eps)
-        return normed * self.weight
+        input_dtype = x.dtype
+        x_fp32 = x.to(torch.float32)
+        variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
+        normed = x_fp32 * torch.rsqrt(variance + self.eps)
+        return (normed * self.weight.to(torch.float32)).to(input_dtype)
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -70,6 +72,11 @@ class RotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (freq_base ** (dim_indices / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
+    def reset_parameters(self, device: torch.device | str | None = None) -> None:
+        dim_indices = torch.arange(0, self.dim, 2, dtype=torch.float32, device=device)
+        inv_freq = 1.0 / (self.freq_base ** (dim_indices / self.dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
     def forward(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
         # x shape: [batch, num_heads, seq_len, head_dim]
         seq_len = x.shape[-2]
@@ -85,7 +92,8 @@ class RotaryEmbedding(nn.Module):
         cos = emb.cos().unsqueeze(0).unsqueeze(0)  # [1, 1, seq_len, head_dim]
         sin = emb.sin().unsqueeze(0).unsqueeze(0)
 
-        return (x * cos) + (rotate_half(x) * sin)
+        x_f32 = x.float()
+        return ((x_f32 * cos) + (rotate_half(x_f32) * sin)).to(x.dtype)
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -156,9 +164,9 @@ class CausalSelfAttention(nn.Module):
         k_rep = repeat_kv(k, self.num_queries_per_kv)
         v_rep = repeat_kv(v, self.num_queries_per_kv)
 
-        # Scaled dot-product attention
+        # Scaled dot-product attention in FP32 for numerical stability across FP16/BF16
         scale = 1.0 / math.sqrt(self.head_dim)
-        scores = torch.matmul(q, k_rep.transpose(-2, -1)) * scale
+        scores = torch.matmul(q.float(), k_rep.transpose(-2, -1).float()) * scale
 
         if mask is not None:
             scores = scores + mask

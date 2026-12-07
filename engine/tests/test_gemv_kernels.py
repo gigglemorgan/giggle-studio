@@ -1,79 +1,134 @@
 """Unit test for individual quantized GEMV CUDA kernels against GGML dequantization."""
 
+from __future__ import annotations
+
 import ctypes
 from pathlib import Path
-import numpy as np
+
 import gguf
+import numpy as np
+import pytest
 
-lib_path = Path("engine/build/libgiggle_engine.so")
-lib = ctypes.CDLL(str(lib_path))
+LIB_PATH = Path(__file__).resolve().parent.parent / "build" / "libgiggle_engine.so"
+MODEL_PATH = Path("data/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
 
-# Kernel signatures
-lib.launch_gemv_f16.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p]
-lib.launch_gemv_q5_0.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p]
-lib.launch_gemv_q8_0.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p]
-lib.launch_gemv_q4_k.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p]
-lib.launch_gemv_q6_k.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p]
 
-# cudaMalloc / cudaMemcpy helpers via ctypes
-cudart = ctypes.CDLL("libcudart.so")
+def _can_test() -> bool:
+    if not LIB_PATH.is_file() or not MODEL_PATH.is_file():
+        return False
+    try:
+        cudart = ctypes.CDLL("libcudart.so")
+        cnt = ctypes.c_int()
+        return cudart.cudaGetDeviceCount(ctypes.byref(cnt)) == 0 and cnt.value > 0
+    except Exception:
+        return False
 
-def cuda_malloc(size_bytes):
-    ptr = ctypes.c_void_p()
-    cudart.cudaMalloc(ctypes.byref(ptr), ctypes.c_size_t(size_bytes))
-    return ptr
 
-def cuda_memcpy_h2d(d_ptr, h_arr):
-    cudart.cudaMemcpy(d_ptr, h_arr.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(h_arr.nbytes), 1)
+CAN_TEST = _can_test()
 
-def cuda_memcpy_d2h(h_arr, d_ptr):
-    cudart.cudaMemcpy(h_arr.ctypes.data_as(ctypes.c_void_p), d_ptr, ctypes.c_size_t(h_arr.nbytes), 2)
 
-reader = gguf.GGUFReader("data/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
+@pytest.mark.gpu
+@pytest.mark.skipif(not CAN_TEST, reason="libgiggle_engine.so, CUDA, or test model not available")
+def test_quantized_gemv_kernels_against_ggml() -> None:
+    lib = ctypes.CDLL(str(LIB_PATH))
+    cudart = ctypes.CDLL("libcudart.so")
 
-for t in reader.tensors:
-    if t.name in ["blk.0.attn_v.weight", "blk.0.attn_q.weight", "blk.0.ffn_down.weight", "blk.11.ffn_down.weight"]:
+    for fn_name in (
+        "launch_gemv_f16",
+        "launch_gemv_q5_0",
+        "launch_gemv_q8_0",
+        "launch_gemv_q4_k",
+        "launch_gemv_q6_k",
+    ):
+        fn = getattr(lib, fn_name)
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+
+    def cuda_malloc(size_bytes: int) -> ctypes.c_void_p:
+        ptr = ctypes.c_void_p()
+        err = cudart.cudaMalloc(ctypes.byref(ptr), ctypes.c_size_t(size_bytes))
+        assert err == 0
+        return ptr
+
+    def cuda_memcpy_h2d(d_ptr: ctypes.c_void_p, h_arr: np.ndarray) -> None:
+        err = cudart.cudaMemcpy(
+            d_ptr, h_arr.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(h_arr.nbytes), 1
+        )
+        assert err == 0
+
+    def cuda_memcpy_d2h(h_arr: np.ndarray, d_ptr: ctypes.c_void_p) -> None:
+        err = cudart.cudaMemcpy(
+            h_arr.ctypes.data_as(ctypes.c_void_p), d_ptr, ctypes.c_size_t(h_arr.nbytes), 2
+        )
+        assert err == 0
+
+    reader = gguf.GGUFReader(str(MODEL_PATH))
+    tested = 0
+    target_tensors = {
+        "blk.0.attn_v.weight",
+        "blk.0.attn_q.weight",
+        "blk.0.ffn_down.weight",
+        "blk.11.ffn_down.weight",
+    }
+
+    for t in reader.tensors:
+        if t.name not in target_tensors:
+            continue
         t_type = int(t.tensor_type)
         shape = list(t.shape)
-        K = shape[0]
-        M = shape[1]
-        print(f"\n--- Testing {t.name} (type={t_type}, shape={shape}, M={M}, K={K}) ---")
+        k_dim, m_dim = int(shape[0]), int(shape[1])
 
-        # Dequantize with GGML for reference
-        deq = gguf.quants.dequantize(t.data, t.tensor_type) # shape (M, K)
-        x = np.ones(K, dtype=np.float16)
-
-        # Reference CPU dot product
+        deq = gguf.quants.dequantize(t.data, t.tensor_type)
+        x = np.ones(k_dim, dtype=np.float16)
         ref_y = deq.dot(x.astype(np.float32)).astype(np.float32)
 
-        # Allocate GPU memory
-        d_w = cuda_malloc(t.data.nbytes)
-        cuda_memcpy_h2d(d_w, np.ascontiguousarray(t.data))
-
+        raw = np.ascontiguousarray(t.data)
+        d_w = cuda_malloc(raw.nbytes)
         d_x = cuda_malloc(x.nbytes)
-        cuda_memcpy_h2d(d_x, x)
-
-        y_gpu = np.zeros(M, dtype=np.float16)
+        y_gpu = np.zeros(m_dim, dtype=np.float16)
         d_y = cuda_malloc(y_gpu.nbytes)
+        try:
+            cuda_memcpy_h2d(d_w, raw)
+            cuda_memcpy_h2d(d_x, x)
 
-        if t_type == 8: # Q8_0
-            lib.launch_gemv_q8_0(d_w, d_x, None, None, d_y, M, K, None)
-        elif t_type == 6: # Q5_0
-            lib.launch_gemv_q5_0(d_w, d_x, None, None, d_y, M, K, None)
-        elif t_type == 12: # Q4_K
-            lib.launch_gemv_q4_k(d_w, d_x, None, None, d_y, M, K, None)
-        elif t_type == 14: # Q6_K
-            lib.launch_gemv_q6_k(d_w, d_x, None, None, d_y, M, K, None)
+            if t_type == 8:
+                lib.launch_gemv_q8_0(d_w, d_x, None, None, d_y, m_dim, k_dim, None)
+            elif t_type == 6:
+                lib.launch_gemv_q5_0(d_w, d_x, None, None, d_y, m_dim, k_dim, None)
+            elif t_type == 12:
+                lib.launch_gemv_q4_k(d_w, d_x, None, None, d_y, m_dim, k_dim, None)
+            elif t_type == 14:
+                lib.launch_gemv_q6_k(d_w, d_x, None, None, d_y, m_dim, k_dim, None)
+            else:
+                continue
 
-        cudart.cudaDeviceSynchronize()
-        cuda_memcpy_d2h(y_gpu, d_y)
+            assert cudart.cudaDeviceSynchronize() == 0
+            cuda_memcpy_d2h(y_gpu, d_y)
+        finally:
+            cudart.cudaFree(d_w)
+            cudart.cudaFree(d_x)
+            cudart.cudaFree(d_y)
 
         y_gpu_f32 = y_gpu.astype(np.float32)
-        has_nan = np.isnan(y_gpu_f32).any()
-        print(f"GPU result has NaN: {has_nan}")
-        if not has_nan:
-            max_diff = np.abs(y_gpu_f32 - ref_y).max()
-            cos = np.dot(y_gpu_f32, ref_y) / (np.linalg.norm(y_gpu_f32) * np.linalg.norm(ref_y))
-            print(f"Max abs diff: {max_diff:.4f}, Cosine sim: {cos:.6f}")
-        else:
-            print("NaN elements:", np.isnan(y_gpu_f32).sum(), "out of", M)
+        assert not np.isnan(y_gpu_f32).any(), f"NaN in {t.name}"
+        cos = float(
+            np.dot(y_gpu_f32, ref_y)
+            / ((np.linalg.norm(y_gpu_f32) + 1e-12) * (np.linalg.norm(ref_y) + 1e-12))
+        )
+        assert cos > 0.999, f"{t.name} cosine sim too low: {cos}"
+        tested += 1
+
+    assert tested > 0
+
+
+if __name__ == "__main__":
+    test_quantized_gemv_kernels_against_ggml()
+    print("All quantized GEMV kernel checks passed.")

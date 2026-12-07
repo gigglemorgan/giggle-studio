@@ -11,7 +11,15 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from llama_cpp import Llama
+from engine.python.tokenizer import GiggleTokenizer
+
+try:
+    from llama_cpp import Llama
+
+    HAS_LLAMA_CPP = True
+except ImportError:
+    Llama = None  # type: ignore[assignment,misc]
+    HAS_LLAMA_CPP = False
 
 
 class ParityTestCase(NamedTuple):
@@ -53,30 +61,39 @@ TEST_CORPUS: list[ParityTestCase] = [
 
 
 def verify_tokenizer_parity(model_path: str | Path) -> bool:
-    """Verify that llama_cpp tokenizes and detokenizes test cases faithfully."""
+    """Verify GiggleTokenizer round-trip and exact parity vs llama.cpp when available."""
     print("=" * 60)
     print("TOKENIZER PARITY VERIFICATION")
     print(f"Model: {model_path}")
     print("=" * 60)
 
-    llm = Llama(
-        model_path=str(model_path),
-        n_gpu_layers=0,  # CPU only for tokenizer check
-        vocab_only=True,
-        verbose=False,
+    giggle_tok = GiggleTokenizer(model_path)
+    llm = (
+        Llama(
+            model_path=str(model_path),
+            n_gpu_layers=0,  # CPU only for tokenizer check
+            vocab_only=True,
+            verbose=False,
+        )
+        if HAS_LLAMA_CPP
+        else None
     )
 
     all_passed = True
     for case in TEST_CORPUS:
         raw_bytes = case.text.encode("utf-8")
-        tokens = llm.tokenize(raw_bytes, add_bos=False)
-        detokenized = llm.detokenize(tokens).decode("utf-8", errors="replace")
+        tokens = giggle_tok.tokenize(raw_bytes, add_bos=False)
+        detokenized = giggle_tok.detokenize(tokens).decode("utf-8", errors="replace")
 
-        # Verify round-trip equality
-        is_exact = detokenized == case.text
+        llama_match = True
+        if llm is not None:
+            llama_tokens = llm.tokenize(raw_bytes, add_bos=False)
+            llama_match = tokens == llama_tokens
+
+        # Verify round-trip equality and llama.cpp token-for-token equality
+        is_exact = (detokenized == case.text) and llama_match
         if not is_exact:
-            # Check if difference is only leading/trailing whitespace normalization
-            stripped_match = detokenized.strip() == case.text.strip()
+            stripped_match = (detokenized.strip() == case.text.strip()) and llama_match
             status = "MATCH (normalized)" if stripped_match else "MISMATCH"
             if not stripped_match:
                 all_passed = False
@@ -87,6 +104,9 @@ def verify_tokenizer_parity(model_path: str | Path) -> bool:
         if not is_exact and status == "MISMATCH":
             print(f"  Expected: {case.text!r}")
             print(f"  Got     : {detokenized!r}")
+            if llm is not None and not llama_match:
+                print(f"  Giggle tokens: {tokens[:20]}")
+                print(f"  Llama  tokens: {llm.tokenize(raw_bytes, add_bos=False)[:20]}")
 
     print("=" * 60)
     result_str = "ALL TOKENIZER PARITY TESTS PASSED" if all_passed else "SOME TESTS FAILED"

@@ -6,6 +6,7 @@ to FP32, and binds them into PyTorch parameters.
 
 from __future__ import annotations
 
+import gc
 import logging
 from pathlib import Path
 from typing import Any
@@ -126,15 +127,24 @@ def load_reference_model(
     if limit_layers is not None:
         config.num_hidden_layers = min(config.num_hidden_layers, limit_layers)
 
-    model = ReferenceCausalLM(config)
+    # Instantiate on meta device first so we never allocate full FP32 weights in host RAM
+    with torch.device("meta"):
+        model = ReferenceCausalLM(config)
+    model = model.to_empty(device=device).to(dtype=dtype)
+    for layer in model.layers:
+        layer.attn.rotary_emb.reset_parameters(device=device)
 
     # Index tensors by name
     tensor_map = {t.name: t for t in reader.tensors}
 
+    def _copy_tensor(dst: torch.Tensor, t_map: dict[str, gguf.ReaderTensor], key: str) -> None:
+        t = load_tensor_data(t_map[key]).to(dtype=dtype)
+        dst.data.copy_(t.to(device=device), non_blocking=False)
+        del t
+
     # Load Embeddings
     if "token_embd.weight" in tensor_map:
-        data = load_tensor_data(tensor_map["token_embd.weight"])
-        model.token_embd.weight.data.copy_(data.to(dtype))
+        _copy_tensor(model.token_embd.weight, tensor_map, "token_embd.weight")
 
     # Load Layers
     for i in range(config.num_hidden_layers):
@@ -143,84 +153,67 @@ def load_reference_model(
         # Norms
         attn_norm_key = f"blk.{i}.attn_norm.weight"
         if attn_norm_key in tensor_map:
-            layer.attn_norm.weight.data.copy_(
-                load_tensor_data(tensor_map[attn_norm_key]).to(dtype)
-            )
+            _copy_tensor(layer.attn_norm.weight, tensor_map, attn_norm_key)
 
         ffn_norm_key = f"blk.{i}.ffn_norm.weight"
         if ffn_norm_key in tensor_map:
-            layer.ffn_norm.weight.data.copy_(load_tensor_data(tensor_map[ffn_norm_key]).to(dtype))
+            _copy_tensor(layer.ffn_norm.weight, tensor_map, ffn_norm_key)
 
         # Attention weights
         q_weight_key = f"blk.{i}.attn_q.weight"
         if q_weight_key in tensor_map:
-            layer.attn.q_proj.weight.data.copy_(
-                load_tensor_data(tensor_map[q_weight_key]).to(dtype)
-            )
+            _copy_tensor(layer.attn.q_proj.weight, tensor_map, q_weight_key)
 
         k_weight_key = f"blk.{i}.attn_k.weight"
         if k_weight_key in tensor_map:
-            layer.attn.k_proj.weight.data.copy_(
-                load_tensor_data(tensor_map[k_weight_key]).to(dtype)
-            )
+            _copy_tensor(layer.attn.k_proj.weight, tensor_map, k_weight_key)
 
         v_weight_key = f"blk.{i}.attn_v.weight"
         if v_weight_key in tensor_map:
-            layer.attn.v_proj.weight.data.copy_(
-                load_tensor_data(tensor_map[v_weight_key]).to(dtype)
-            )
+            _copy_tensor(layer.attn.v_proj.weight, tensor_map, v_weight_key)
 
         o_weight_key = f"blk.{i}.attn_output.weight"
         if o_weight_key in tensor_map:
-            layer.attn.o_proj.weight.data.copy_(
-                load_tensor_data(tensor_map[o_weight_key]).to(dtype)
-            )
+            _copy_tensor(layer.attn.o_proj.weight, tensor_map, o_weight_key)
 
         # Attention biases (if present)
         if config.has_qkv_bias:
             q_bias_key = f"blk.{i}.attn_q.bias"
             if q_bias_key in tensor_map and layer.attn.q_proj.bias is not None:
-                layer.attn.q_proj.bias.data.copy_(
-                    load_tensor_data(tensor_map[q_bias_key]).to(dtype)
-                )
+                _copy_tensor(layer.attn.q_proj.bias, tensor_map, q_bias_key)
 
             k_bias_key = f"blk.{i}.attn_k.bias"
             if k_bias_key in tensor_map and layer.attn.k_proj.bias is not None:
-                layer.attn.k_proj.bias.data.copy_(
-                    load_tensor_data(tensor_map[k_bias_key]).to(dtype)
-                )
+                _copy_tensor(layer.attn.k_proj.bias, tensor_map, k_bias_key)
 
             v_bias_key = f"blk.{i}.attn_v.bias"
             if v_bias_key in tensor_map and layer.attn.v_proj.bias is not None:
-                layer.attn.v_proj.bias.data.copy_(
-                    load_tensor_data(tensor_map[v_bias_key]).to(dtype)
-                )
+                _copy_tensor(layer.attn.v_proj.bias, tensor_map, v_bias_key)
 
         # MLP weights
         gate_key = f"blk.{i}.ffn_gate.weight"
         if gate_key in tensor_map:
-            layer.mlp.gate_proj.weight.data.copy_(load_tensor_data(tensor_map[gate_key]).to(dtype))
+            _copy_tensor(layer.mlp.gate_proj.weight, tensor_map, gate_key)
 
         up_key = f"blk.{i}.ffn_up.weight"
         if up_key in tensor_map:
-            layer.mlp.up_proj.weight.data.copy_(load_tensor_data(tensor_map[up_key]).to(dtype))
+            _copy_tensor(layer.mlp.up_proj.weight, tensor_map, up_key)
 
         down_key = f"blk.{i}.ffn_down.weight"
         if down_key in tensor_map:
-            layer.mlp.down_proj.weight.data.copy_(load_tensor_data(tensor_map[down_key]).to(dtype))
+            _copy_tensor(layer.mlp.down_proj.weight, tensor_map, down_key)
 
     # Output norm
     if "output_norm.weight" in tensor_map:
-        model.output_norm.weight.data.copy_(
-            load_tensor_data(tensor_map["output_norm.weight"]).to(dtype)
-        )
+        _copy_tensor(model.output_norm.weight, tensor_map, "output_norm.weight")
 
     # LM Head (output.weight or tied to token_embd.weight)
     if "output.weight" in tensor_map:
-        model.output.weight.data.copy_(load_tensor_data(tensor_map["output.weight"]).to(dtype))
+        _copy_tensor(model.output.weight, tensor_map, "output.weight")
     else:
         model.output.weight.data.copy_(model.token_embd.weight.data)
 
-    model.to(device=device, dtype=dtype)
+    del tensor_map, reader
+    gc.collect()
     model.eval()
     return model, config

@@ -1,10 +1,12 @@
 """Giggle Studio native CUDA inference backend ("giggle-engine").
 
 Directly executes GGUF models on Blackwell sm_120 using Giggle Engine.
+Strictly isolated from llama.cpp: never imports or uses llama_cpp.
 """
 
 from __future__ import annotations
 
+import codecs
 import gc
 import logging
 import time
@@ -18,33 +20,28 @@ logger = logging.getLogger("giggle_backend")
 
 try:
     from engine.python.giggle_engine import GiggleEngine
+    from engine.python.tokenizer import GiggleTokenizer
 
     HAS_GIGGLE_ENGINE = True
 except Exception as e:
     logger.warning("Giggle Engine not available: %s", e)
     HAS_GIGGLE_ENGINE = False
 
-try:
-    from llama_cpp import Llama
-
-    HAS_TOKENIZER = True
-except ImportError:
-    HAS_TOKENIZER = False
-
 
 class GiggleBackend(InferenceBackend):
-    """Executes models using Giggle Studio's proprietary CUDA C++ engine."""
+    """Executes models using Giggle Studio's open-source (Apache-2.0) CUDA C++ engine."""
 
     def __init__(self) -> None:
         super().__init__()
         self.engine: Any | None = None
-        self.tokenizer: Any | None = None
+        self.tokenizer: GiggleTokenizer | None = None
         self.eos_token_ids: set[int] = {151643, 151644, 151645, 2, 0}
 
     def load(self, model_path: str, config: dict[str, Any]) -> dict[str, Any]:
         if not HAS_GIGGLE_ENGINE:
             raise RuntimeError(
-                "giggle-engine is not built or unavailable. Build engine/ with CMake first."
+                "giggle-engine derlenmemiş veya kullanılamıyor. "
+                "Lütfen önce engine/ modülünü derleyin veya model yükleme penceresinden llama.cpp backend'ini manuel seçin."
             )
 
         self.unload()
@@ -52,7 +49,7 @@ class GiggleBackend(InferenceBackend):
 
         path = Path(model_path)
         if not path.is_file():
-            raise FileNotFoundError(f"Model file not found: {model_path}")
+            raise FileNotFoundError(f"Model dosyası bulunamadı: {model_path}")
 
         n_ctx = int(config.get("n_ctx", 2048))
         precision = str(config.get("precision", "native")).lower()
@@ -64,21 +61,14 @@ class GiggleBackend(InferenceBackend):
             n_ctx,
         )
 
+        self.tokenizer = GiggleTokenizer(path)
+        self.eos_token_ids.update(self.tokenizer.eos_token_ids)
+
         self.engine = GiggleEngine(
             model_path=str(path),
             precision=precision,
             max_seq_len=n_ctx,
         )
-
-        # Load vocab-only tokenizer (CPU only, ~0 MB VRAM)
-        if HAS_TOKENIZER:
-            try:
-                self.tokenizer = Llama(str(path), vocab_only=True, verbose=False)
-                # Discover EOS tokens
-                if hasattr(self.tokenizer, "token_eos"):
-                    self.eos_token_ids.add(self.tokenizer.token_eos())
-            except Exception as e:
-                logger.warning("Failed to load GGUF tokenizer: %s", e)
 
         load_time = time.time() - start_time
         vram_bytes = self.engine.vram_usage_bytes
@@ -136,15 +126,15 @@ class GiggleBackend(InferenceBackend):
         if self.tokenizer is None:
             raise RuntimeError("Cannot generate: Tokenizer is not available.")
 
-        # Tokenize prompt
         prompt_tokens: list[int] = self.tokenizer.tokenize(prompt.encode("utf-8"))
         if not prompt_tokens:
-            prompt_tokens = [151643]
+            bos = self.tokenizer.token_bos()
+            prompt_tokens = [bos if bos is not None else 151643]
 
         max_tokens = int(sampling_params.get("max_tokens", 256))
         start_time = time.time()
 
-        # Prefill prompt
+        # Prefill prompt (token-by-token until M4 batched prefill)
         self.engine.reset_kv_cache()
         self.engine.prefill(prompt_tokens)
         ttft = time.time() - start_time
@@ -152,6 +142,7 @@ class GiggleBackend(InferenceBackend):
         cur_token = prompt_tokens[-1]
         cur_pos = len(prompt_tokens)
         generated_count = 0
+        utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         for _ in range(max_tokens):
             t0 = time.time()
@@ -161,11 +152,22 @@ class GiggleBackend(InferenceBackend):
             cur_pos += 1
 
             if next_token in self.eos_token_ids:
+                tail = utf8_decoder.decode(b"", final=True)
+                if tail:
+                    yield {
+                        "token": tail,
+                        "token_id": next_token,
+                        "done": False,
+                        "stats": {
+                            "ttft_ms": ttft * 1000.0,
+                            "tokens_per_second": 0.0,
+                            "tokens_generated": generated_count,
+                        },
+                    }
                 break
 
-            # Detokenize single token
             token_bytes = self.tokenizer.detokenize([next_token])
-            token_str = token_bytes.decode("utf-8", errors="replace")
+            token_str = utf8_decoder.decode(token_bytes, final=False)
 
             dt = time.time() - t0
             tps = 1.0 / dt if dt > 0 else 0.0
