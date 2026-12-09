@@ -53,12 +53,14 @@ class GiggleBackend(InferenceBackend):
 
         n_ctx = int(config.get("n_ctx", 2048))
         precision = str(config.get("precision", "native")).lower()
+        host_embd = bool(config.get("host_embd", False))
 
         logger.info(
-            "Loading %s into Giggle Engine (precision=%s, max_ctx=%d)...",
+            "Loading %s into Giggle Engine (precision=%s, max_ctx=%d, host_embd=%s)...",
             path.name,
             precision,
             n_ctx,
+            host_embd,
         )
 
         self.tokenizer = GiggleTokenizer(path)
@@ -68,6 +70,7 @@ class GiggleBackend(InferenceBackend):
             model_path=str(path),
             precision=precision,
             max_seq_len=n_ctx,
+            host_embd=host_embd,
         )
 
         load_time = time.time() - start_time

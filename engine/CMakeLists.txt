@@ -16,6 +16,7 @@ include_directories(include)
 
 add_library(giggle_engine SHARED
     src/giggle_engine.cu
+    kernels/embedding.cu
     kernels/rmsnorm.cu
     kernels/rope.cu
     kernels/swiglu.cu

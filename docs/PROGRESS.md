@@ -24,6 +24,7 @@
 | **Engine M1** | Naive CUDA Engine (FP16, Q8_0, Q5_0, Q4_K, Q6_K, supervisor backend integration) | **Completed** | Native mixed quant GEMV kernels, logits parity on 2048 tokens (Cosine 0.999994, Top-1 99.95%, Greedy 256 tok 100% identical), 271.5 tok/s decode, 657.8 MB VRAM footprint, supervisor IPC streaming. Tagged `engine-m1-done`. |
 | **Step S0** | CachyOS Toolchain, Memguard, Distro Scripts, Contributor Review, M1 Re-verification | **Completed** | CUDA 13.5 (`sm_120`, GCC 16.2.1), `libgiggle_engine.so` rebuilt, `memguard.py` + `gpu_run.sh`, 48/48 backend + 22/22 engine tests, 0.5B streamed parity (`Cosine 0.999995`, `peak_tree_rss=3.22 GiB`), contributor audit clean. Tagged `env-cachyos-done`. |
 | **M2a Step a** | Tagged VRAM Pool Accounting, CLI `info --vram`, Empty CUDA Context Baseline | **Completed** | Every `cudaMalloc`/`cudaFree` routed via tagged pool (`weights_embd`, `weights_layer`, `weights_output`, `kv`, `scratch`, `other`), `giggle-engine info --vram` CLI added, empty CUDA context measured (`162.0 MiB`), FP16 embedding overhead confirmed (`+170.4 / +426.6 / +720.2 MiB`). |
+| **M2a Step b** | Quantized Embeddings Row-Gather Kernel, Tied Sharing & Host Mmap Option | **Completed** | Removed FP16 `token_embd` dequantization (`embedding.cu` for F32/F16/Q5_0/Q8_0/Q4_K/Q6_K), tied `output_weight` shares quantized `token_embd`, untied `host_embd` mmap+pinned-row staging cuts 8B `weights.embd` to `0 MiB` (`+0.13%` decode delta, identical tokens). |
 
 ---
 
@@ -396,6 +397,38 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
 
 5. **Tests:**
    - `engine/tests/test_vram_accounting.py`: `2/2 passed` (CLI JSON prediction + live tagged pool breakdown matching prediction).
+
+---
+
+## 10. Milestone M2a Step b: Quantized Embeddings, Tied Sharing & Host-Mmap Input Embeddings
+
+### Verified (Commands + Real Numbers)
+
+1. **Quantized Row-Gather-Dequantize Kernel (`engine/kernels/embedding.cu`, `engine/src/giggle_engine.cu`, `engine/python/giggle_engine.py`):**
+   - Implemented `launch_embed_row_dequant` for `F32`, `F16`, `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`.
+   - Removed default FP16 dequantization of `token_embd.weight` in `GiggleEngine` (`precision="native"`).
+   - Fixed `giggle_finalize_model` to share the single quantized `token_embd` tensor with `output_weight` when tied (without duplicating or forcing `type=1`).
+   - Added `giggle_set_host_tensor` + `host_embd=True` mode for untied models: keeps `token_embd.weight` in `mmap` host memory and stages only the active row (`2.25 KB` on 8B) via pinned host/device staging buffers.
+
+2. **3-Model VRAM Reduction (`n_ctx=4096`):**
+   - **Quantized on GPU (`docs/benchmarks/m2a_step_b_vram_quant_embd.csv`):**
+     - `Qwen2.5-0.5B`: Pool `511.44 MiB` (`embd=89.26`), `cuda_peak_delta=586.38 MiB` (`smi_proc_peak=760 MiB` vs `llama.cpp 914 MiB`, `-16.8%`).
+     - `Qwen2.5-3B`: Pool `2145.94 MiB` (`embd=166.92`), `cuda_peak_delta=2445.62 MiB` (`smi_proc_peak=2616 MiB` vs `llama.cpp 2482 MiB`, `vs_floor +13.38%`).
+     - `Llama-3.1-8B`: Pool `5197.40 MiB` (`embd=281.81`), `cuda_peak_delta=5407.88 MiB` (`smi_proc_peak=5562 MiB` vs `llama.cpp 5390 MiB`, `vs_floor +3.79%`).
+   - **Host-mmap (`host_embd=True`, `docs/benchmarks/m2a_step_b_vram_host_embd.csv`):**
+     - `Qwen2.5-0.5B`: Pool `422.19 MiB` (`embd=0.0`), `cuda_peak_delta=511.75 MiB`, `smi_proc_peak=670 MiB` (vs `llama.cpp 914 MiB`, `-26.7%`).
+     - `Qwen2.5-3B`: Pool `1979.02 MiB` (`embd=0.0`), `cuda_peak_delta=2270.62 MiB`, `smi_proc_peak=2448 MiB` (vs `llama.cpp 2482 MiB`, `-1.4%`).
+     - `Llama-3.1-8B`: Pool `4915.59 MiB` (`embd=0.0`), `cuda_peak_delta=5129.62 MiB`, `smi_proc_peak=5280 MiB` (vs `llama.cpp 5390 MiB`, `-2.0%`).
+
+3. **Decode Speed Cost of `host_embd=True` on `Llama-3.1-8B-Instruct` (`tg256`, 10 runs, 2 warmups):**
+   - `host_embd=False`: `46.90 tok/s` (`std=0.45`, `CV=0.95%`, `pool=5197.40 MiB`).
+   - `host_embd=True`: `46.96 tok/s` (`std=0.51`, `CV=1.09%`, `pool=4915.59 MiB`).
+   - Delta: `+0.13%` (zero measurable decode cost; greedy output tokens identical).
+
+4. **Parity & Unit Tests:**
+   - `Qwen2.5-0.5B` streamed parity (`512 tok + 256 greedy`, `docs/benchmarks/m2a_b_qwen05b_parity.json`): `Max Abs Diff 0.169282`, `Mean KL 0.000023`, `Cosine 0.999995`, `Top-1 100.00%`, `Greedy 256 tok: 100% identical`, **PASSED**.
+   - `engine/tests/test_embedding_quant.py`: `3/3 passed` (`Q5_0`/`Q8_0`/`Q4_K`/`Q6_K` row-dequant vs `gguf`, tied `Q4_K` sharing without `output.weight`, `host_embd` logit equivalence).
+
 
 
 

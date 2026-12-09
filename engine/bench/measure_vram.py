@@ -95,7 +95,9 @@ def _mib(num_bytes: int | float) -> float:
     return round(float(num_bytes) / (1024.0 * 1024.0), 2)
 
 
-def _measure_giggle_worker(model_path: str, n_ctx: int, prompt_len: int, gen_len: int) -> None:
+def _measure_giggle_worker(
+    model_path: str, n_ctx: int, prompt_len: int, gen_len: int, host_embd: bool = False
+) -> None:
     """Child-process worker measuring GiggleEngine VRAM cleanly."""
     from engine.python.giggle_engine import GiggleEngine, cuda_mem_get_info
     from engine.python.vram_estimator import estimate_vram
@@ -108,7 +110,7 @@ def _measure_giggle_worker(model_path: str, n_ctx: int, prompt_len: int, gen_len
     base_free, total_bytes = cuda_mem_get_info()
     smi_ctx_mb = query_process_vram_mb(pid)
 
-    engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx)
+    engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd)
     after_load_free, _ = cuda_mem_get_info()
     smi_load = query_nvidia_smi_used_mb()
     smi_proc_load = query_process_vram_mb(pid)
@@ -118,6 +120,7 @@ def _measure_giggle_worker(model_path: str, n_ctx: int, prompt_len: int, gen_len
         n_ctx=n_ctx,
         kv_k="f16",
         kv_v="f16",
+        embd_mode="host_pinned" if host_embd else "quantized",
         cuda_context_bytes=int(smi_ctx_mb * 1024 * 1024) if smi_ctx_mb > 0 else 162 * 1024 * 1024,
     )
 
@@ -177,7 +180,7 @@ def _measure_giggle_worker(model_path: str, n_ctx: int, prompt_len: int, gen_len
 
 
 def measure_giggle_subprocess(
-    model_path: str, n_ctx: int, prompt_len: int, gen_len: int
+    model_path: str, n_ctx: int, prompt_len: int, gen_len: int, host_embd: bool = False
 ) -> VRAMResult:
     cmd = [
         sys.executable,
@@ -192,6 +195,8 @@ def measure_giggle_subprocess(
         "--gen-len",
         str(gen_len),
     ]
+    if host_embd:
+        cmd.append("--host-embd")
     out = subprocess.check_output(cmd, text=True).strip()
     data = json.loads(out.splitlines()[-1])
     total_bytes = int(data["total_bytes"])
@@ -303,6 +308,10 @@ def main() -> None:
     parser.add_argument("--prompt-len", type=int, default=32)
     parser.add_argument("--gen-len", type=int, default=256)
     parser.add_argument("--flash-attn", type=str, default="auto", choices=["auto", "on", "off"])
+    parser.add_argument(
+        "--host-embd", action="store_true", help="Keep untied input embeddings on host"
+    )
+    parser.add_argument("--skip-llamacpp", action="store_true", help="Measure giggle-engine only")
     parser.add_argument("--output-csv", type=str, default="docs/benchmarks/m1b_vram_comparison.csv")
     parser.add_argument(
         "--output-json", type=str, default="docs/benchmarks/m1b_vram_comparison.json"
@@ -314,7 +323,9 @@ def main() -> None:
 
     if args.worker_giggle:
         assert args.single_model is not None
-        _measure_giggle_worker(args.single_model, args.n_ctx, args.prompt_len, args.gen_len)
+        _measure_giggle_worker(
+            args.single_model, args.n_ctx, args.prompt_len, args.gen_len, host_embd=args.host_embd
+        )
         return
 
     results: list[VRAMResult] = []
@@ -325,7 +336,9 @@ def main() -> None:
             continue
 
         print(f"\n=== VRAM Audit ({p.name}, n_ctx={args.n_ctx}) ===")
-        g_res = measure_giggle_subprocess(model_path, args.n_ctx, args.prompt_len, args.gen_len)
+        g_res = measure_giggle_subprocess(
+            model_path, args.n_ctx, args.prompt_len, args.gen_len, host_embd=args.host_embd
+        )
         results.append(g_res)
         print(
             f"  giggle-engine : cuda_peak_delta={g_res.cuda_peak_delta_mb:7.1f} MiB "
@@ -333,16 +346,17 @@ def main() -> None:
             f"(+{g_res.smi_peak_delta_mb:.0f} MiB)"
         )
 
-        time.sleep(1.0)
-        l_res = measure_llamacpp_subprocess(
-            model_path, args.n_ctx, args.prompt_len, args.gen_len, flash_attn=args.flash_attn
-        )
-        results.append(l_res)
-        print(
-            f"  llama.cpp     : cuda_peak_delta={l_res.cuda_peak_delta_mb:7.1f} MiB, "
-            f"smi_peak={l_res.smi_peak_mb:.0f} MiB (+{l_res.smi_peak_delta_mb:.0f} MiB)"
-        )
-        time.sleep(1.0)
+        if not args.skip_llamacpp:
+            time.sleep(1.0)
+            l_res = measure_llamacpp_subprocess(
+                model_path, args.n_ctx, args.prompt_len, args.gen_len, flash_attn=args.flash_attn
+            )
+            results.append(l_res)
+            print(
+                f"  llama.cpp     : cuda_peak_delta={l_res.cuda_peak_delta_mb:7.1f} MiB, "
+                f"smi_peak={l_res.smi_peak_mb:.0f} MiB (+{l_res.smi_peak_delta_mb:.0f} MiB)"
+            )
+            time.sleep(1.0)
 
     if not results:
         print("No models measured.")

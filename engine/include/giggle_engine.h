@@ -57,6 +57,20 @@ bool giggle_set_tensor(
 );
 
 /**
+ * Register a tensor kept in host memory (e.g., mmap input embedding table for untied models).
+ * Only the active rows are staged into VRAM on demand.
+ */
+bool giggle_set_host_tensor(
+    giggle_model_handle_t handle,
+    const char* tensor_name,
+    int32_t tensor_type,
+    const void* host_data,
+    size_t data_bytes,
+    const int64_t* shape,
+    int32_t n_dims
+);
+
+/**
  * Finalize model setup, bind tied weights if needed, and verify readiness.
  */
 bool giggle_finalize_model(giggle_model_handle_t handle);

@@ -29,6 +29,7 @@ void launch_gemv_q6_k_f32(const void* W_blocks, const half* x, float* y, int M, 
 
 void launch_decode_attention(const half* q, const half* k_cache, const half* v_cache, half* out, int cur_seq_len, int num_q_heads, int num_kv_heads, int head_dim, int max_ctx, cudaStream_t stream);
 int launch_greedy_sample(const float* d_logits, int* d_out_token, int vocab_size, cudaStream_t stream);
+void launch_embed_row_dequant(const void* W_embd, int32_t tensor_type, int32_t token_id, half* out, int hidden_size, cudaStream_t stream);
 }
 
 struct TensorWeight {
@@ -83,7 +84,12 @@ struct GiggleModel {
     int* d_sample_out = nullptr;
 
     // Weights
-    half* d_token_embd = nullptr;
+    TensorWeight token_embd;
+    bool token_embd_on_host = false;
+    const uint8_t* h_token_embd = nullptr;
+    size_t token_embd_row_bytes = 0;
+    void* h_embd_row_staging = nullptr;
+    void* d_embd_row_staging = nullptr;
     half* d_output_norm = nullptr;
     float* d_rope_freqs = nullptr;
     TensorWeight output_weight;
@@ -292,9 +298,15 @@ bool giggle_set_tensor(
     }
 
     if (name == "token_embd.weight") {
-        model->d_token_embd = (half*)upload_tensor_to_device(
-            model, GIGGLE_VRAM_TAG_WEIGHTS_EMBD, tensor_type, host_data, data_bytes, num_elements, true
+        bool convert_f32_to_f16 = (tensor_type == 0);
+        model->token_embd.d_ptr = upload_tensor_to_device(
+            model, GIGGLE_VRAM_TAG_WEIGHTS_EMBD, tensor_type, host_data, data_bytes, num_elements, convert_f32_to_f16
         );
+        model->token_embd.type = convert_f32_to_f16 ? 1 : tensor_type;
+        model->token_embd.M = M;
+        model->token_embd.K = K;
+        model->token_embd.bytes = convert_f32_to_f16 ? (num_elements * sizeof(half)) : data_bytes;
+        model->token_embd_on_host = false;
         return true;
     }
     if (name == "output_norm.weight") {
@@ -414,16 +426,72 @@ bool giggle_set_tensor(
     return false;
 }
 
+bool giggle_set_host_tensor(
+    giggle_model_handle_t handle,
+    const char* tensor_name,
+    int32_t tensor_type,
+    const void* host_data,
+    size_t data_bytes,
+    const int64_t* shape,
+    int32_t n_dims
+) {
+    if (!handle || !tensor_name || !host_data || data_bytes == 0) return false;
+    auto* model = (GiggleModel*)handle;
+    std::string name(tensor_name);
+    if (name != "token_embd.weight") {
+        return false;
+    }
+    if (tensor_type != 0 && tensor_type != 1 && tensor_type != 6 &&
+        tensor_type != 8 && tensor_type != 12 && tensor_type != 14) {
+        fprintf(stderr, "[giggle-engine] Unsupported host embedding tensor_type=%d\n", tensor_type);
+        return false;
+    }
+
+    int32_t M = 1, K = 1;
+    if (n_dims >= 2) {
+        K = (int32_t)shape[0];
+        M = (int32_t)shape[1];
+    } else if (n_dims == 1) {
+        M = (int32_t)shape[0];
+        K = 1;
+    }
+    if (M <= 0 || data_bytes % (size_t)M != 0) {
+        fprintf(stderr, "[giggle-engine] Invalid host embedding shape M=%d bytes=%zu\n", M, data_bytes);
+        return false;
+    }
+
+    size_t row_bytes = data_bytes / (size_t)M;
+    if (model->h_embd_row_staging) {
+        cudaFreeHost(model->h_embd_row_staging);
+        model->h_embd_row_staging = nullptr;
+    }
+    CUDA_CHECK(cudaMallocHost(&model->h_embd_row_staging, row_bytes));
+    model->d_embd_row_staging = pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, row_bytes);
+
+    model->token_embd_on_host = true;
+    model->h_token_embd = (const uint8_t*)host_data;
+    model->token_embd_row_bytes = row_bytes;
+    model->token_embd.d_ptr = nullptr;
+    model->token_embd.type = tensor_type;
+    model->token_embd.M = M;
+    model->token_embd.K = K;
+    model->token_embd.bytes = data_bytes;
+    return true;
+}
+
 bool giggle_finalize_model(giggle_model_handle_t handle) {
     if (!handle) return false;
     auto* model = (GiggleModel*)handle;
 
-    // Handle tied output weight (if output.weight is not provided, tie to token_embd)
-    if (!model->output_weight.d_ptr && model->d_token_embd) {
-        model->output_weight.d_ptr = model->d_token_embd;
-        model->output_weight.type = 1; // F16
-        model->output_weight.M = model->config.vocab_size;
-        model->output_weight.K = model->config.hidden_size;
+    // Handle tied output weight (if output.weight is not provided, share quantized token_embd)
+    if (!model->output_weight.d_ptr) {
+        if (model->token_embd_on_host) {
+            fprintf(stderr, "[giggle-engine] Tied output.weight requires token_embd.weight in VRAM\n");
+            return false;
+        }
+        if (model->token_embd.d_ptr) {
+            model->output_weight = model->token_embd;
+        }
     }
 
     CUDA_CHECK(cudaStreamSynchronize(model->stream));
@@ -449,6 +517,11 @@ void giggle_free_model(giggle_model_handle_t handle) {
     }
 
     pool_free_all(model);
+
+    if (model->h_embd_row_staging) {
+        cudaFreeHost(model->h_embd_row_staging);
+        model->h_embd_row_staging = nullptr;
+    }
 
     if (model->stream) {
         cudaStreamDestroy(model->stream);
@@ -553,15 +626,37 @@ int32_t giggle_decode_step(
     int rope_type = model->config.rope_type;
     cudaStream_t st = model->stream;
 
-    // 1. Embedding lookup: x_0 = token_embd[token_id]
-    if (model->d_token_embd) {
+    // 1. Embedding lookup: x_0 = dequant(token_embd[token_id])
+    if (token_id < 0 || token_id >= model->config.vocab_size) {
+        token_id = 0;
+    }
+    if (model->token_embd_on_host && model->h_token_embd) {
+        const uint8_t* src_row = model->h_token_embd + (size_t)token_id * model->token_embd_row_bytes;
+        std::memcpy(model->h_embd_row_staging, src_row, model->token_embd_row_bytes);
         CUDA_CHECK(cudaMemcpyAsync(
-            model->d_act_x,
-            model->d_token_embd + (size_t)token_id * hidden,
-            hidden * sizeof(half),
-            cudaMemcpyDeviceToDevice,
+            model->d_embd_row_staging,
+            model->h_embd_row_staging,
+            model->token_embd_row_bytes,
+            cudaMemcpyHostToDevice,
             st
         ));
+        launch_embed_row_dequant(
+            model->d_embd_row_staging,
+            model->token_embd.type,
+            0,
+            model->d_act_x,
+            hidden,
+            st
+        );
+    } else if (model->token_embd.d_ptr) {
+        launch_embed_row_dequant(
+            model->token_embd.d_ptr,
+            model->token_embd.type,
+            token_id,
+            model->d_act_x,
+            hidden,
+            st
+        );
     }
 
     // 2. Transformer layers

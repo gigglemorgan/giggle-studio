@@ -169,6 +169,17 @@ if _lib is not None:
     ]
     _lib.giggle_set_tensor.restype = c_bool
 
+    _lib.giggle_set_host_tensor.argtypes = [
+        c_void_p,
+        c_char_p,
+        c_int32,
+        c_void_p,
+        c_size_t,
+        POINTER(c_int64),
+        c_int32,
+    ]
+    _lib.giggle_set_host_tensor.restype = c_bool
+
     _lib.giggle_finalize_model.argtypes = [c_void_p]
     _lib.giggle_finalize_model.restype = c_bool
 
@@ -292,9 +303,12 @@ class GiggleEngine:
         precision: str = "f16",
         max_seq_len: int = 2048,
         limit_layers: int | None = None,
+        host_embd: bool = False,
     ) -> None:
         self._lib = _require_lib()
         self._handle: Any = None
+        self._kept_reader: gguf.GGUFReader | None = None
+        self._embd_host_view: np.ndarray | None = None
 
         self.model_path = Path(model_path)
         if not self.model_path.is_file():
@@ -302,6 +316,7 @@ class GiggleEngine:
 
         self.precision = precision.lower()
         self.max_seq_len = max_seq_len
+        self.host_embd = host_embd
 
         reader = gguf.GGUFReader(str(self.model_path))
         arch = str(_get_field(reader, "general.architecture", "qwen2")).lower()
@@ -334,6 +349,10 @@ class GiggleEngine:
 
         tensor_names = {t.name for t in reader.tensors}
         has_qkv_bias = "blk.0.attn_q.bias" in tensor_names
+        has_output_weight = "output.weight" in tensor_names
+        if self.host_embd and not has_output_weight:
+            logger.info("Tied output.weight detected; keeping token_embd.weight quantized in VRAM.")
+            self.host_embd = False
 
         vocab_size = 151936
         for t in reader.tensors:
@@ -370,7 +389,10 @@ class GiggleEngine:
                 mm.madvise(mmap.MADV_DONTNEED)
             except OSError:
                 pass
-        del reader
+        if self._embd_host_view is not None:
+            self._kept_reader = reader
+        else:
+            del reader
 
         ok = self._lib.giggle_finalize_model(self._handle)
         if not ok:
@@ -455,8 +477,23 @@ class GiggleEngine:
                     c_int32(len(shape)),
                 )
                 del data_f16
+            elif name == "token_embd.weight" and self.host_embd and t_type in (0, 1, 6, 8, 12, 14):
+                # Keep input embedding table in mmap host memory; only needed rows are staged
+                view = t.data if t.data.flags["C_CONTIGUOUS"] else np.ascontiguousarray(t.data)
+                self._embd_host_view = view
+                ok_host = self._lib.giggle_set_host_tensor(
+                    self._handle,
+                    name.encode("utf-8"),
+                    c_int32(t_type),
+                    c_void_p(view.ctypes.data),
+                    c_size_t(view.nbytes),
+                    shape_arr,
+                    c_int32(len(shape)),
+                )
+                if not ok_host:
+                    raise RuntimeError("Failed to register host token_embd.weight")
             else:
-                if name == "token_embd.weight" or t_type in (0, 1):
+                if t_type in (0, 1):
                     data_f16 = self._dequantize_tensor_f16(t)
                     self._lib.giggle_set_tensor(
                         self._handle,
@@ -530,6 +567,8 @@ class GiggleEngine:
         if getattr(self, "_handle", None) and getattr(self, "_lib", None):
             self._lib.giggle_free_model(self._handle)
             self._handle = None
+        self._embd_host_view = None
+        self._kept_reader = None
 
     @property
     def vram_usage_bytes(self) -> int:

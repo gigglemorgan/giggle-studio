@@ -90,8 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     info_p.add_argument(
         "--embd-mode",
         type=str,
-        default="f16_dequant",
-        choices=["f16_dequant", "quantized", "host_pinned"],
+        default="quantized",
+        choices=["quantized", "host_pinned", "f16_dequant"],
         help="Embedding placement mode for prediction",
     )
     info_p.add_argument("--json", action="store_true", help="Output JSON")

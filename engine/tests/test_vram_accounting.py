@@ -39,7 +39,15 @@ def test_vram_estimator_cli_json(capsys: pytest.CaptureFixture[str]) -> None:
         payload["predicted"]["kv_bytes"]
         < estimate_vram(MODEL_05B, n_ctx=4096)["predicted"]["kv_bytes"]
     )
-    assert payload["floor"]["weights_embd_bytes"] < payload["predicted"]["weights_embd_bytes"]
+    assert payload["floor"]["weights_embd_bytes"] == payload["predicted"]["weights_embd_bytes"]
+    assert (
+        payload["predicted"]["weights_embd_bytes"]
+        < (
+            estimate_vram(MODEL_05B, n_ctx=4096, embd_mode="f16_dequant")["predicted"][
+                "weights_embd_bytes"
+            ]
+        )
+    )
 
 
 @pytest.mark.skipif(not MODEL_05B.is_file(), reason="0.5B model not present")

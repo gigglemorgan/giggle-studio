@@ -64,7 +64,7 @@ def estimate_vram(
     kv_k: str = "f16",
     kv_v: str = "f16",
     *,
-    embd_mode: str = "f16_dequant",
+    embd_mode: str = "quantized",
     cuda_context_bytes: int = DEFAULT_CUDA_CONTEXT_BYTES,
 ) -> dict[str, Any]:
     """Predict VRAM breakdown and theoretical floor from GGUF headers.
@@ -134,14 +134,18 @@ def estimate_vram(
     if vocab_size == 0:
         vocab_size = int(_get_field(reader, "tokenizer.ggml.tokens_count", 151936))
 
-    if embd_mode == "f16_dequant":
+    effective_embd_mode = embd_mode
+    if not has_output_weight and effective_embd_mode == "host_pinned":
+        effective_embd_mode = "quantized"
+
+    if effective_embd_mode == "f16_dequant":
         pred_embd_bytes = embd_f16_bytes
-    elif embd_mode == "quantized":
+    elif effective_embd_mode == "quantized":
         pred_embd_bytes = embd_gguf_bytes
     else:
         pred_embd_bytes = 0
 
-    floor_embd_bytes = 0 if embd_mode == "host_pinned" else embd_gguf_bytes
+    floor_embd_bytes = 0 if effective_embd_mode == "host_pinned" else embd_gguf_bytes
 
     # KV Cache at capacity n_ctx
     kv_elems_per_side = num_layers * n_ctx * num_kv_heads * head_dim
@@ -201,7 +205,7 @@ def estimate_vram(
             "n_ctx": n_ctx,
             "kv_k": kv_k.lower(),
             "kv_v": kv_v.lower(),
-            "embd_mode": embd_mode,
+            "embd_mode": effective_embd_mode,
         },
         "predicted": {
             "weights_embd_bytes": pred_embd_bytes,
