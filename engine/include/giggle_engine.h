@@ -115,6 +115,44 @@ int32_t giggle_decode_step(
  */
 size_t giggle_get_vram_usage(giggle_model_handle_t handle);
 
+typedef enum {
+    GIGGLE_VRAM_TAG_WEIGHTS_EMBD = 0,
+    GIGGLE_VRAM_TAG_WEIGHTS_LAYER = 1,
+    GIGGLE_VRAM_TAG_WEIGHTS_OUTPUT = 2,
+    GIGGLE_VRAM_TAG_KV = 3,
+    GIGGLE_VRAM_TAG_SCRATCH = 4,
+    GIGGLE_VRAM_TAG_OTHER = 5,
+    GIGGLE_VRAM_TAG_COUNT = 6
+} giggle_vram_tag_t;
+
+typedef struct {
+    uint64_t weights_embd_bytes;
+    uint64_t weights_layer_bytes;
+    uint64_t weights_output_bytes;
+    uint64_t kv_bytes;
+    uint64_t scratch_bytes;
+    uint64_t other_bytes;
+    uint64_t total_pool_bytes;
+    uint64_t peak_pool_bytes;
+    uint64_t pre_model_cuda_used_bytes;
+    uint64_t cuda_free_bytes;
+    uint64_t cuda_total_bytes;
+    uint32_t alloc_counts[6];
+} giggle_vram_breakdown_t;
+
+/**
+ * Get detailed tagged VRAM pool accounting breakdown for this model.
+ */
+bool giggle_get_vram_breakdown(
+    giggle_model_handle_t handle,
+    giggle_vram_breakdown_t* out_breakdown
+);
+
+/**
+ * Initialize the primary CUDA context explicitly (useful for measuring empty context baseline).
+ */
+bool giggle_cuda_init_context(void);
+
 /**
  * Query CUDA device free and total VRAM via cudaMemGetInfo.
  */

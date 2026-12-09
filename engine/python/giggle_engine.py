@@ -19,6 +19,8 @@ from ctypes import (
     c_int32,
     c_int64,
     c_size_t,
+    c_uint32,
+    c_uint64,
     c_void_p,
 )
 from pathlib import Path
@@ -52,7 +54,9 @@ for p in LIB_PATHS:
 
 def _require_lib() -> ctypes.CDLL:
     if _lib is None:
-        raise RuntimeError("libgiggle_engine.so not found or failed to load. Run CMake build first.")
+        raise RuntimeError(
+            "libgiggle_engine.so not found or failed to load. Run CMake build first."
+        )
     return _lib
 
 
@@ -92,6 +96,61 @@ class GiggleConfig(Structure):
             "quant_type": self.quant_type.decode("utf-8"),
             "rope_type": self.rope_type,
             "rope_freq_scale": self.rope_freq_scale,
+        }
+
+
+class GiggleVramBreakdown(Structure):
+    _fields_ = [
+        ("weights_embd_bytes", c_uint64),
+        ("weights_layer_bytes", c_uint64),
+        ("weights_output_bytes", c_uint64),
+        ("kv_bytes", c_uint64),
+        ("scratch_bytes", c_uint64),
+        ("other_bytes", c_uint64),
+        ("total_pool_bytes", c_uint64),
+        ("peak_pool_bytes", c_uint64),
+        ("pre_model_cuda_used_bytes", c_uint64),
+        ("cuda_free_bytes", c_uint64),
+        ("cuda_total_bytes", c_uint64),
+        ("alloc_counts", c_uint32 * 6),
+    ]
+
+    def to_dict(self) -> dict[str, Any]:
+        cuda_used = (
+            int(self.cuda_total_bytes - self.cuda_free_bytes)
+            if self.cuda_total_bytes >= self.cuda_free_bytes
+            else 0
+        )
+        cuda_delta = (
+            int(cuda_used - self.pre_model_cuda_used_bytes)
+            if cuda_used >= self.pre_model_cuda_used_bytes
+            else 0
+        )
+        return {
+            "weights_embd_bytes": int(self.weights_embd_bytes),
+            "weights_layer_bytes": int(self.weights_layer_bytes),
+            "weights_output_bytes": int(self.weights_output_bytes),
+            "weights_total_bytes": int(
+                self.weights_embd_bytes + self.weights_layer_bytes + self.weights_output_bytes
+            ),
+            "kv_bytes": int(self.kv_bytes),
+            "scratch_bytes": int(self.scratch_bytes),
+            "other_bytes": int(self.other_bytes),
+            "total_pool_bytes": int(self.total_pool_bytes),
+            "peak_pool_bytes": int(self.peak_pool_bytes),
+            "pre_model_cuda_used_bytes": int(self.pre_model_cuda_used_bytes),
+            "cuda_free_bytes": int(self.cuda_free_bytes),
+            "cuda_total_bytes": int(self.cuda_total_bytes),
+            "cuda_used_bytes": cuda_used,
+            "cuda_delta_bytes": cuda_delta,
+            "alloc_counts": {
+                "weights_embd": int(self.alloc_counts[0]),
+                "weights_layer": int(self.alloc_counts[1]),
+                "weights_output": int(self.alloc_counts[2]),
+                "kv": int(self.alloc_counts[3]),
+                "scratch": int(self.alloc_counts[4]),
+                "other": int(self.alloc_counts[5]),
+            },
         }
 
 
@@ -149,8 +208,20 @@ if _lib is not None:
     _lib.giggle_get_vram_usage.argtypes = [c_void_p]
     _lib.giggle_get_vram_usage.restype = c_size_t
 
+    _lib.giggle_get_vram_breakdown.argtypes = [c_void_p, POINTER(GiggleVramBreakdown)]
+    _lib.giggle_get_vram_breakdown.restype = c_bool
+
+    _lib.giggle_cuda_init_context.argtypes = []
+    _lib.giggle_cuda_init_context.restype = c_bool
+
     _lib.giggle_get_cuda_mem_info.argtypes = [POINTER(c_size_t), POINTER(c_size_t)]
     _lib.giggle_get_cuda_mem_info.restype = c_bool
+
+
+def cuda_init_context() -> bool:
+    """Explicitly initialize the primary CUDA context."""
+    lib = _require_lib()
+    return bool(lib.giggle_cuda_init_context())
 
 
 def cuda_mem_get_info() -> tuple[int, int]:
@@ -246,9 +317,7 @@ class GiggleEngine:
         num_kv_heads = int(_get_field(reader, f"{arch}.attention.head_count_kv", num_heads))
         intermediate_size = int(_get_field(reader, f"{arch}.feed_forward_length", 4864))
         num_layers = int(_get_field(reader, f"{arch}.block_count", 24))
-        head_dim = int(
-            _get_field(reader, f"{arch}.attention.key_length", hidden_size // num_heads)
-        )
+        head_dim = int(_get_field(reader, f"{arch}.attention.key_length", hidden_size // num_heads))
 
         rms_eps = float(_get_field(reader, f"{arch}.attention.layer_norm_rms_epsilon", 1e-6))
         rope_base = float(
@@ -467,6 +536,15 @@ class GiggleEngine:
         if not self._handle:
             return 0
         return int(self._lib.giggle_get_vram_usage(self._handle))
+
+    def get_vram_breakdown(self) -> dict[str, Any]:
+        """Return tagged VRAM pool accounting breakdown for the loaded model."""
+        if not self._handle:
+            raise RuntimeError("Model is closed")
+        bd = GiggleVramBreakdown()
+        if not self._lib.giggle_get_vram_breakdown(self._handle, ctypes.byref(bd)):
+            raise RuntimeError("giggle_get_vram_breakdown failed")
+        return bd.to_dict()
 
     def reset_kv_cache(self) -> None:
         if not self._handle:

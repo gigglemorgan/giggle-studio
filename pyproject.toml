@@ -69,10 +69,11 @@ dev = [
 
 [project.scripts]
 giggle = "giggle_studio.cli:main"
+giggle-engine = "engine.python.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["backend"]
-include = ["app*", "giggle_studio*"]
+where = ["backend", "."]
+include = ["app*", "giggle_studio*", "engine*"]
 
 [tool.ruff]
 target-version = "py312"

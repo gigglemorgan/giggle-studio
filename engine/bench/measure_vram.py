@@ -45,12 +45,22 @@ class VRAMResult:
     smi_peak_mb: float
     smi_after_unload_mb: float
     smi_peak_delta_mb: float
+    smi_proc_load_mb: float
+    smi_proc_peak_mb: float
     cuda_baseline_used_mb: float
     cuda_load_delta_mb: float
     cuda_peak_delta_mb: float
     cuda_peak_total_used_mb: float
     cuda_unload_residual_mb: float
     engine_internal_pool_mb: float | None = None
+    weights_embd_mb: float | None = None
+    weights_layer_mb: float | None = None
+    weights_output_mb: float | None = None
+    kv_mb: float | None = None
+    scratch_mb: float | None = None
+    other_mb: float | None = None
+    floor_process_mb: float | None = None
+    vs_floor_pct: float | None = None
 
 
 def query_nvidia_smi_used_mb() -> float:
@@ -65,6 +75,22 @@ def query_nvidia_smi_used_mb() -> float:
         return 0.0
 
 
+def query_process_vram_mb(pid: int) -> float:
+    """Return per-process GPU used_memory in MiB via nvidia-smi."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            text=True,
+        ).strip()
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) == 2 and int(parts[0]) == pid:
+                return float(parts[1])
+    except Exception:
+        pass
+    return 0.0
+
+
 def _mib(num_bytes: int | float) -> float:
     return round(float(num_bytes) / (1024.0 * 1024.0), 2)
 
@@ -72,17 +98,28 @@ def _mib(num_bytes: int | float) -> float:
 def _measure_giggle_worker(model_path: str, n_ctx: int, prompt_len: int, gen_len: int) -> None:
     """Child-process worker measuring GiggleEngine VRAM cleanly."""
     from engine.python.giggle_engine import GiggleEngine, cuda_mem_get_info
+    from engine.python.vram_estimator import estimate_vram
 
+    pid = os.getpid()
     # Measure OS-level nvidia-smi before CUDA primary context creation (matches llama_probe)
     smi_base = query_nvidia_smi_used_mb()
     # First call initializes CUDA primary context; second captures steady baseline
     cuda_mem_get_info()
     base_free, total_bytes = cuda_mem_get_info()
+    smi_ctx_mb = query_process_vram_mb(pid)
 
     engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx)
     after_load_free, _ = cuda_mem_get_info()
     smi_load = query_nvidia_smi_used_mb()
-    internal_pool_bytes = engine.vram_usage_bytes
+    smi_proc_load = query_process_vram_mb(pid)
+    bd = engine.get_vram_breakdown()
+    est = estimate_vram(
+        model_path,
+        n_ctx=n_ctx,
+        kv_k="f16",
+        kv_v="f16",
+        cuda_context_bytes=int(smi_ctx_mb * 1024 * 1024) if smi_ctx_mb > 0 else 162 * 1024 * 1024,
+    )
 
     prompt = [100 + (i * 7) % 1000 for i in range(prompt_len)]
     engine.reset_kv_cache()
@@ -92,11 +129,24 @@ def _measure_giggle_worker(model_path: str, n_ctx: int, prompt_len: int, gen_len
 
     after_run_free, _ = cuda_mem_get_info()
     smi_peak = max(smi_load, query_nvidia_smi_used_mb())
+    smi_proc_peak = max(smi_proc_load, query_process_vram_mb(pid))
 
     engine.close()
     del engine
     after_unload_free, _ = cuda_mem_get_info()
     smi_unload = query_nvidia_smi_used_mb()
+
+    floor_proc_bytes = est["floor"]["process_total_bytes"]
+    actual_proc_bytes = (
+        int(smi_proc_peak * 1024 * 1024)
+        if smi_proc_peak > 0
+        else int(bd["total_pool_bytes"] + int(smi_ctx_mb * 1024 * 1024))
+    )
+    vs_floor_pct = (
+        round((actual_proc_bytes / floor_proc_bytes - 1.0) * 100.0, 2)
+        if floor_proc_bytes > 0
+        else 0.0
+    )
 
     payload = {
         "total_bytes": total_bytes,
@@ -107,16 +157,28 @@ def _measure_giggle_worker(model_path: str, n_ctx: int, prompt_len: int, gen_len
         "load_delta_bytes": base_free - after_load_free,
         "peak_delta_bytes": base_free - after_run_free,
         "unload_residual_bytes": base_free - after_unload_free,
-        "internal_pool_bytes": internal_pool_bytes,
+        "internal_pool_bytes": bd["total_pool_bytes"],
+        "weights_embd_bytes": bd["weights_embd_bytes"],
+        "weights_layer_bytes": bd["weights_layer_bytes"],
+        "weights_output_bytes": bd["weights_output_bytes"],
+        "kv_bytes": bd["kv_bytes"],
+        "scratch_bytes": bd["scratch_bytes"],
+        "other_bytes": bd["other_bytes"],
+        "floor_process_bytes": floor_proc_bytes,
+        "vs_floor_pct": vs_floor_pct,
         "smi_baseline_mb": smi_base,
         "smi_after_load_mb": smi_load,
         "smi_peak_mb": smi_peak,
         "smi_after_unload_mb": smi_unload,
+        "smi_proc_load_mb": smi_proc_load,
+        "smi_proc_peak_mb": smi_proc_peak,
     }
     print(json.dumps(payload))
 
 
-def measure_giggle_subprocess(model_path: str, n_ctx: int, prompt_len: int, gen_len: int) -> VRAMResult:
+def measure_giggle_subprocess(
+    model_path: str, n_ctx: int, prompt_len: int, gen_len: int
+) -> VRAMResult:
     cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -144,12 +206,22 @@ def measure_giggle_subprocess(model_path: str, n_ctx: int, prompt_len: int, gen_
         smi_peak_mb=round(float(data["smi_peak_mb"]), 2),
         smi_after_unload_mb=round(float(data["smi_after_unload_mb"]), 2),
         smi_peak_delta_mb=round(float(data["smi_peak_mb"]) - float(data["smi_baseline_mb"]), 2),
+        smi_proc_load_mb=round(float(data["smi_proc_load_mb"]), 2),
+        smi_proc_peak_mb=round(float(data["smi_proc_peak_mb"]), 2),
         cuda_baseline_used_mb=_mib(total_bytes - int(data["baseline_free_bytes"])),
         cuda_load_delta_mb=_mib(int(data["load_delta_bytes"])),
         cuda_peak_delta_mb=_mib(int(data["peak_delta_bytes"])),
         cuda_peak_total_used_mb=_mib(total_bytes - int(data["after_run_free_bytes"])),
         cuda_unload_residual_mb=_mib(int(data["unload_residual_bytes"])),
         engine_internal_pool_mb=_mib(int(data["internal_pool_bytes"])),
+        weights_embd_mb=_mib(int(data["weights_embd_bytes"])),
+        weights_layer_mb=_mib(int(data["weights_layer_bytes"])),
+        weights_output_mb=_mib(int(data["weights_output_bytes"])),
+        kv_mb=_mib(int(data["kv_bytes"])),
+        scratch_mb=_mib(int(data["scratch_bytes"])),
+        other_mb=_mib(int(data["other_bytes"])),
+        floor_process_mb=_mib(int(data["floor_process_bytes"])),
+        vs_floor_pct=float(data["vs_floor_pct"]),
     )
 
 
@@ -181,14 +253,16 @@ def measure_llamacpp_subprocess(
         flash_attn,
     ]
 
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
-    )
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     smi_peak = smi_base
+    smi_proc_peak = 0.0
     while proc.poll() is None:
         smi_cur = query_nvidia_smi_used_mb()
         if smi_cur > smi_peak:
             smi_peak = smi_cur
+        proc_cur = query_process_vram_mb(proc.pid)
+        if proc_cur > smi_proc_peak:
+            smi_proc_peak = proc_cur
         time.sleep(0.1)
 
     stdout, stderr = proc.communicate()
@@ -209,6 +283,8 @@ def measure_llamacpp_subprocess(
         smi_peak_mb=round(smi_peak, 2),
         smi_after_unload_mb=round(smi_after_unload, 2),
         smi_peak_delta_mb=round(smi_peak - smi_base, 2),
+        smi_proc_load_mb=round(smi_proc_peak, 2),
+        smi_proc_peak_mb=round(smi_proc_peak, 2),
         cuda_baseline_used_mb=_mib(total_bytes - int(data["baseline_free_bytes"])),
         cuda_load_delta_mb=_mib(int(data["load_delta_bytes"])),
         cuda_peak_delta_mb=_mib(int(data["peak_delta_bytes"])),
@@ -228,7 +304,9 @@ def main() -> None:
     parser.add_argument("--gen-len", type=int, default=256)
     parser.add_argument("--flash-attn", type=str, default="auto", choices=["auto", "on", "off"])
     parser.add_argument("--output-csv", type=str, default="docs/benchmarks/m1b_vram_comparison.csv")
-    parser.add_argument("--output-json", type=str, default="docs/benchmarks/m1b_vram_comparison.json")
+    parser.add_argument(
+        "--output-json", type=str, default="docs/benchmarks/m1b_vram_comparison.json"
+    )
     # Internal single-process worker mode for GiggleEngine
     parser.add_argument("--worker-giggle", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--single-model", type=str, default=None, help=argparse.SUPPRESS)

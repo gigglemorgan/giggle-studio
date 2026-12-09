@@ -55,6 +55,12 @@ struct LayerWeights {
     TensorWeight down_weight;
 };
 
+struct PoolAllocation {
+    void* ptr = nullptr;
+    giggle_vram_tag_t tag = GIGGLE_VRAM_TAG_OTHER;
+    size_t bytes = 0;
+};
+
 struct GiggleModel {
     giggle_config_t config;
     cudaStream_t stream = nullptr;
@@ -83,9 +89,46 @@ struct GiggleModel {
     TensorWeight output_weight;
     std::vector<LayerWeights> layers;
 
-    std::vector<void*> allocated_ptrs;
+    std::vector<PoolAllocation> pool_allocs;
+    uint64_t tag_bytes[GIGGLE_VRAM_TAG_COUNT] = {0};
+    uint32_t alloc_counts[GIGGLE_VRAM_TAG_COUNT] = {0};
     size_t total_vram = 0;
+    size_t peak_vram = 0;
+    uint64_t pre_model_cuda_used_bytes = 0;
 };
+
+static void* pool_alloc(GiggleModel* model, giggle_vram_tag_t tag, size_t bytes) {
+    if (!model || bytes == 0) return nullptr;
+    void* ptr = nullptr;
+    CUDA_CHECK(cudaMalloc(&ptr, bytes));
+    int idx = (int)tag;
+    if (idx < 0 || idx >= GIGGLE_VRAM_TAG_COUNT) {
+        idx = (int)GIGGLE_VRAM_TAG_OTHER;
+    }
+    model->pool_allocs.push_back(PoolAllocation{ptr, (giggle_vram_tag_t)idx, bytes});
+    model->tag_bytes[idx] += (uint64_t)bytes;
+    model->alloc_counts[idx] += 1;
+    model->total_vram += bytes;
+    if (model->total_vram > model->peak_vram) {
+        model->peak_vram = model->total_vram;
+    }
+    return ptr;
+}
+
+static void pool_free_all(GiggleModel* model) {
+    if (!model) return;
+    for (const auto& alloc : model->pool_allocs) {
+        if (alloc.ptr) {
+            cudaFree(alloc.ptr);
+        }
+    }
+    model->pool_allocs.clear();
+    for (int i = 0; i < GIGGLE_VRAM_TAG_COUNT; ++i) {
+        model->tag_bytes[i] = 0;
+        model->alloc_counts[i] = 0;
+    }
+    model->total_vram = 0;
+}
 
 static void dispatch_gemv(
     const TensorWeight& w,
@@ -147,6 +190,13 @@ giggle_model_handle_t giggle_create_model(
         model->config.max_seq_len = max_seq_len;
     }
 
+    // Ensure primary CUDA context exists and capture pre-allocation VRAM used
+    CUDA_CHECK(cudaFree(0));
+    size_t init_free = 0, init_total = 0;
+    if (cudaMemGetInfo(&init_free, &init_total) == cudaSuccess) {
+        model->pre_model_cuda_used_bytes = (uint64_t)(init_total - init_free);
+    }
+
     CUDA_CHECK(cudaStreamCreate(&model->stream));
 
     int hidden = model->config.hidden_size;
@@ -159,42 +209,23 @@ giggle_model_handle_t giggle_create_model(
 
     // 1. Allocate KV cache
     size_t kv_size = (size_t)layers * max_ctx * num_kv_heads * head_dim * sizeof(half);
-    CUDA_CHECK(cudaMalloc(&model->d_kv_k, kv_size));
-    CUDA_CHECK(cudaMalloc(&model->d_kv_v, kv_size));
-    model->allocated_ptrs.push_back(model->d_kv_k);
-    model->allocated_ptrs.push_back(model->d_kv_v);
+    model->d_kv_k = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_KV, kv_size);
+    model->d_kv_v = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_KV, kv_size);
     CUDA_CHECK(cudaMemsetAsync(model->d_kv_k, 0, kv_size, model->stream));
     CUDA_CHECK(cudaMemsetAsync(model->d_kv_v, 0, kv_size, model->stream));
-    model->total_vram += 2 * kv_size;
 
-    // 2. Allocate Activation Buffers (reused across all layers)
-    CUDA_CHECK(cudaMalloc(&model->d_act_x, (size_t)hidden * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_norm, (size_t)hidden * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_q, (size_t)num_q_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_k, (size_t)num_kv_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_v, (size_t)num_kv_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_attn_out, (size_t)num_q_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_gate, (size_t)inter * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_up, (size_t)inter * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_act_mlp_out, (size_t)inter * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&model->d_logits, (size_t)model->config.vocab_size * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&model->d_sample_out, sizeof(int)));
-
-    model->allocated_ptrs.push_back(model->d_act_x);
-    model->allocated_ptrs.push_back(model->d_act_norm);
-    model->allocated_ptrs.push_back(model->d_act_q);
-    model->allocated_ptrs.push_back(model->d_act_k);
-    model->allocated_ptrs.push_back(model->d_act_v);
-    model->allocated_ptrs.push_back(model->d_act_attn_out);
-    model->allocated_ptrs.push_back(model->d_act_gate);
-    model->allocated_ptrs.push_back(model->d_act_up);
-    model->allocated_ptrs.push_back(model->d_act_mlp_out);
-    model->allocated_ptrs.push_back(model->d_logits);
-    model->allocated_ptrs.push_back(model->d_sample_out);
-
-    size_t act_vram = ((size_t)hidden * 2 + (size_t)num_q_heads * head_dim * 2 + (size_t)num_kv_heads * head_dim * 2 + (size_t)inter * 3) * sizeof(half)
-                    + (size_t)model->config.vocab_size * sizeof(float) + sizeof(int);
-    model->total_vram += act_vram;
+    // 2. Allocate Activation / Scratch Buffers (reused across all layers)
+    model->d_act_x = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)hidden * sizeof(half));
+    model->d_act_norm = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)hidden * sizeof(half));
+    model->d_act_q = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)num_q_heads * head_dim * sizeof(half));
+    model->d_act_k = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)num_kv_heads * head_dim * sizeof(half));
+    model->d_act_v = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)num_kv_heads * head_dim * sizeof(half));
+    model->d_act_attn_out = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)num_q_heads * head_dim * sizeof(half));
+    model->d_act_gate = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)inter * sizeof(half));
+    model->d_act_up = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)inter * sizeof(half));
+    model->d_act_mlp_out = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)inter * sizeof(half));
+    model->d_logits = (float*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)model->config.vocab_size * sizeof(float));
+    model->d_sample_out = (int*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, sizeof(int));
 
     // 3. Initialize layers
     model->layers.resize(layers);
@@ -205,6 +236,7 @@ giggle_model_handle_t giggle_create_model(
 
 static void* upload_tensor_to_device(
     GiggleModel* model,
+    giggle_vram_tag_t tag,
     int32_t tensor_type,
     const void* host_data,
     size_t data_bytes,
@@ -221,15 +253,12 @@ static void* upload_tensor_to_device(
         for (size_t i = 0; i < num_elements; ++i) {
             temp[i] = __float2half(src[i]);
         }
-        CUDA_CHECK(cudaMalloc(&d_ptr, f16_bytes));
+        d_ptr = pool_alloc(model, tag, f16_bytes);
         CUDA_CHECK(cudaMemcpyAsync(d_ptr, temp.data(), f16_bytes, cudaMemcpyHostToDevice, model->stream));
-        model->total_vram += f16_bytes;
     } else {
-        CUDA_CHECK(cudaMalloc(&d_ptr, data_bytes));
+        d_ptr = pool_alloc(model, tag, data_bytes);
         CUDA_CHECK(cudaMemcpyAsync(d_ptr, host_data, data_bytes, cudaMemcpyHostToDevice, model->stream));
-        model->total_vram += data_bytes;
     }
-    model->allocated_ptrs.push_back(d_ptr);
     return d_ptr;
 }
 
@@ -264,26 +293,26 @@ bool giggle_set_tensor(
 
     if (name == "token_embd.weight") {
         model->d_token_embd = (half*)upload_tensor_to_device(
-            model, tensor_type, host_data, data_bytes, num_elements, true
+            model, GIGGLE_VRAM_TAG_WEIGHTS_EMBD, tensor_type, host_data, data_bytes, num_elements, true
         );
         return true;
     }
     if (name == "output_norm.weight") {
         model->d_output_norm = (half*)upload_tensor_to_device(
-            model, tensor_type, host_data, data_bytes, num_elements, true
+            model, GIGGLE_VRAM_TAG_WEIGHTS_OUTPUT, tensor_type, host_data, data_bytes, num_elements, true
         );
         return true;
     }
     if (name == "rope_freqs.weight") {
         // Keep FP32 frequency divisors for Llama-3 RoPE scaling
         model->d_rope_freqs = (float*)upload_tensor_to_device(
-            model, tensor_type, host_data, data_bytes, num_elements, false
+            model, GIGGLE_VRAM_TAG_WEIGHTS_OUTPUT, tensor_type, host_data, data_bytes, num_elements, false
         );
         return true;
     }
     if (name == "output.weight") {
         model->output_weight.d_ptr = upload_tensor_to_device(
-            model, tensor_type, host_data, data_bytes, num_elements, false
+            model, GIGGLE_VRAM_TAG_WEIGHTS_OUTPUT, tensor_type, host_data, data_bytes, num_elements, false
         );
         model->output_weight.type = tensor_type;
         model->output_weight.M = M;
@@ -304,11 +333,11 @@ bool giggle_set_tensor(
             auto& l = model->layers[layer_idx];
 
             if (sub == "attn_norm.weight") {
-                l.d_attn_norm = (half*)upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, true);
+                l.d_attn_norm = (half*)upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, true);
                 return true;
             }
             if (sub == "attn_q.weight") {
-                l.q_weight.d_ptr = upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, false);
+                l.q_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
                 l.q_weight.type = tensor_type;
                 l.q_weight.M = M;
                 l.q_weight.K = K;
@@ -316,11 +345,11 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "attn_q.bias") {
-                l.d_q_bias = (half*)upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, true);
+                l.d_q_bias = (half*)upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, true);
                 return true;
             }
             if (sub == "attn_k.weight") {
-                l.k_weight.d_ptr = upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, false);
+                l.k_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
                 l.k_weight.type = tensor_type;
                 l.k_weight.M = M;
                 l.k_weight.K = K;
@@ -328,11 +357,11 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "attn_k.bias") {
-                l.d_k_bias = (half*)upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, true);
+                l.d_k_bias = (half*)upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, true);
                 return true;
             }
             if (sub == "attn_v.weight") {
-                l.v_weight.d_ptr = upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, false);
+                l.v_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
                 l.v_weight.type = tensor_type;
                 l.v_weight.M = M;
                 l.v_weight.K = K;
@@ -340,11 +369,11 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "attn_v.bias") {
-                l.d_v_bias = (half*)upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, true);
+                l.d_v_bias = (half*)upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, true);
                 return true;
             }
             if (sub == "attn_output.weight") {
-                l.o_weight.d_ptr = upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, false);
+                l.o_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
                 l.o_weight.type = tensor_type;
                 l.o_weight.M = M;
                 l.o_weight.K = K;
@@ -352,11 +381,11 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "ffn_norm.weight") {
-                l.d_ffn_norm = (half*)upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, true);
+                l.d_ffn_norm = (half*)upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, true);
                 return true;
             }
             if (sub == "ffn_gate.weight") {
-                l.gate_weight.d_ptr = upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, false);
+                l.gate_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
                 l.gate_weight.type = tensor_type;
                 l.gate_weight.M = M;
                 l.gate_weight.K = K;
@@ -364,7 +393,7 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "ffn_up.weight") {
-                l.up_weight.d_ptr = upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, false);
+                l.up_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
                 l.up_weight.type = tensor_type;
                 l.up_weight.M = M;
                 l.up_weight.K = K;
@@ -372,7 +401,7 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "ffn_down.weight") {
-                l.down_weight.d_ptr = upload_tensor_to_device(model, tensor_type, host_data, data_bytes, num_elements, false);
+                l.down_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
                 l.down_weight.type = tensor_type;
                 l.down_weight.M = M;
                 l.down_weight.K = K;
@@ -419,10 +448,7 @@ void giggle_free_model(giggle_model_handle_t handle) {
         cudaStreamSynchronize(model->stream);
     }
 
-    for (void* ptr : model->allocated_ptrs) {
-        if (ptr) cudaFree(ptr);
-    }
-    model->allocated_ptrs.clear();
+    pool_free_all(model);
 
     if (model->stream) {
         cudaStreamDestroy(model->stream);
@@ -443,6 +469,38 @@ size_t giggle_get_vram_usage(giggle_model_handle_t handle) {
     if (!handle) return 0;
     auto* model = (GiggleModel*)handle;
     return model->total_vram;
+}
+
+bool giggle_get_vram_breakdown(
+    giggle_model_handle_t handle,
+    giggle_vram_breakdown_t* out_breakdown
+) {
+    if (!handle || !out_breakdown) return false;
+    auto* model = (GiggleModel*)handle;
+    std::memset(out_breakdown, 0, sizeof(*out_breakdown));
+    out_breakdown->weights_embd_bytes = model->tag_bytes[GIGGLE_VRAM_TAG_WEIGHTS_EMBD];
+    out_breakdown->weights_layer_bytes = model->tag_bytes[GIGGLE_VRAM_TAG_WEIGHTS_LAYER];
+    out_breakdown->weights_output_bytes = model->tag_bytes[GIGGLE_VRAM_TAG_WEIGHTS_OUTPUT];
+    out_breakdown->kv_bytes = model->tag_bytes[GIGGLE_VRAM_TAG_KV];
+    out_breakdown->scratch_bytes = model->tag_bytes[GIGGLE_VRAM_TAG_SCRATCH];
+    out_breakdown->other_bytes = model->tag_bytes[GIGGLE_VRAM_TAG_OTHER];
+    out_breakdown->total_pool_bytes = (uint64_t)model->total_vram;
+    out_breakdown->peak_pool_bytes = (uint64_t)model->peak_vram;
+    out_breakdown->pre_model_cuda_used_bytes = model->pre_model_cuda_used_bytes;
+    for (int i = 0; i < GIGGLE_VRAM_TAG_COUNT; ++i) {
+        out_breakdown->alloc_counts[i] = model->alloc_counts[i];
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        out_breakdown->cuda_free_bytes = (uint64_t)free_b;
+        out_breakdown->cuda_total_bytes = (uint64_t)total_b;
+    }
+    return true;
+}
+
+bool giggle_cuda_init_context(void) {
+    cudaError_t err = cudaFree(0);
+    return err == cudaSuccess;
 }
 
 bool giggle_get_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes) {

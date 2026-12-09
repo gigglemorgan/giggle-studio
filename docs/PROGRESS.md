@@ -23,6 +23,7 @@
 | **Engine M0** | Giggle Engine Ground Truth (PyTorch reference, baseline benchmark, logits parity) | **Completed** | PyTorch reference model for Qwen2/Llama3, GGUF loader with dequantization, logits comparison tool ($\ge 99.9\%$ cosine similarity, 100% top-1 agreement), tokenizer parity (100% on 8 test cases), llama.cpp baseline benchmark recorded under GPU lock. Tagged `engine-m0-done`. |
 | **Engine M1** | Naive CUDA Engine (FP16, Q8_0, Q5_0, Q4_K, Q6_K, supervisor backend integration) | **Completed** | Native mixed quant GEMV kernels, logits parity on 2048 tokens (Cosine 0.999994, Top-1 99.95%, Greedy 256 tok 100% identical), 271.5 tok/s decode, 657.8 MB VRAM footprint, supervisor IPC streaming. Tagged `engine-m1-done`. |
 | **Step S0** | CachyOS Toolchain, Memguard, Distro Scripts, Contributor Review, M1 Re-verification | **Completed** | CUDA 13.5 (`sm_120`, GCC 16.2.1), `libgiggle_engine.so` rebuilt, `memguard.py` + `gpu_run.sh`, 48/48 backend + 22/22 engine tests, 0.5B streamed parity (`Cosine 0.999995`, `peak_tree_rss=3.22 GiB`), contributor audit clean. Tagged `env-cachyos-done`. |
+| **M2a Step a** | Tagged VRAM Pool Accounting, CLI `info --vram`, Empty CUDA Context Baseline | **Completed** | Every `cudaMalloc`/`cudaFree` routed via tagged pool (`weights_embd`, `weights_layer`, `weights_output`, `kv`, `scratch`, `other`), `giggle-engine info --vram` CLI added, empty CUDA context measured (`162.0 MiB`), FP16 embedding overhead confirmed (`+170.4 / +426.6 / +720.2 MiB`). |
 
 ---
 
@@ -370,5 +371,31 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
 
 ### Needs User Action
 - *(Carried forward from Section 7: `NVreg_RestrictProfilingToAdminUsers=0` for `ncu`, and Node 22 LTS for `vitest` / `scripts/check.sh` step 4.)*
+
+---
+
+## 9. Milestone M2a Step a: Tagged VRAM Pool Accounting, `info --vram` & CUDA Context Baseline
+
+### Verified (Commands + Real Numbers)
+
+1. **Tagged CUDA Memory Pool (`engine/include/giggle_engine.h`, `engine/src/giggle_engine.cu`, `engine/python/giggle_engine.py`):**
+   - Routed every `cudaMalloc`/`cudaFree` through `pool_alloc`/`pool_free_all` with tags (`weights_embd`, `weights_layer`, `weights_output`, `kv`, `scratch`, `other`), exposing `giggle_get_vram_breakdown` and `giggle_cuda_init_context`.
+   - Rebuilt `engine/build/libgiggle_engine.so` cleanly (`nvcc 13.5.37`, `sm_120`, `-j 2`).
+
+2. **Empty Worker CUDA-Context Baseline (`scripts/gpu_run.sh`):**
+   - Fresh worker initializing primary context (`cudaFree(0)`): `nvidia-smi` per-process `used_memory = 162.0 MiB` (`smi_before=1000.0 MiB`, `smi_after=1170.0 MiB`, `smi_delta=170.0 MiB`, `cuda_used=1169.75 MiB`; identical `162.0 MiB` under `CUDA_MODULE_LOADING=LAZY`).
+
+3. **Pre-load Predictor CLI (`engine/python/vram_estimator.py`, `engine/python/cli.py`, `pyproject.toml`):**
+   - `.venv/bin/giggle-engine info --vram <model> --ctx 4096 --kv-k f16 --kv-v f16` predicts exact per-tag VRAM and theoretical floor from GGUF headers without loading weights or initializing CUDA.
+
+4. **3-Model Matrix Allocator Accounting Audit (`n_ctx=4096`, `docs/benchmarks/m2a_step_a_vram_accounting.csv`):**
+   - **Qwen2.5-0.5B-Instruct (`Q4_K_M`):** Pool `681.84 MiB` (`embd=259.66`, `layer=235.63`, `output=137.94`, `kv=48.00`, `scratch=0.61`), `smi_proc_peak=930 MiB` vs `llama.cpp 914 MiB` (`cuda_peak_delta=778.38` vs `752.00 MiB`), Floor `672.86 MiB` (`+38.22%`, `token_embd` FP16 dequant adds `+170.40 MiB` over `Q5_0` `89.26 MiB`).
+   - **Qwen2.5-3B-Instruct (`Q4_K_M`):** Pool `2572.52 MiB` (`embd=593.50`, `layer=1590.93`, `output=243.43`, `kv=144.00`, `scratch=0.66`), `smi_proc_peak=3042 MiB` vs `llama.cpp 2482 MiB` (`cuda_peak_delta=2912.62` vs `2320.00 MiB`), Floor `2307.34 MiB` (`+31.84%`, `token_embd` FP16 dequant adds `+426.58 MiB` over `Q4_K` `166.92 MiB`).
+   - **Meta-Llama-3.1-8B-Instruct (`Q4_K_M`):** Pool `5917.59 MiB` (`embd=1002.00`, `layer=3992.00`, `output=410.98`, `kv=512.00`, `scratch=0.61`), `smi_proc_peak=6282 MiB` vs `llama.cpp 5390 MiB` (`cuda_peak_delta=6117.25` vs `5225.88 MiB`), Floor `5358.89 MiB` (`+17.23%`, `token_embd` FP16 dequant adds `+720.19 MiB` over `Q4_K` `281.81 MiB`).
+   - Confirms suspected cause: FP16 embedding dequantization accounts for `+170.40 / +426.58 / +720.19 MiB`, and separate `cudaMalloc` driver/alignment overhead accounts for the remainder (~`+50` to `+150 MiB`).
+
+5. **Tests:**
+   - `engine/tests/test_vram_accounting.py`: `2/2 passed` (CLI JSON prediction + live tagged pool breakdown matching prediction).
+
 
 
