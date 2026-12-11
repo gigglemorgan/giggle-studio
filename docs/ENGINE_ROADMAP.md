@@ -103,3 +103,15 @@ If a target is missed, say so plainly with numbers and name the next bottleneck.
 ## Rules for this update
 Fair comparison: always report llama.cpp default and llama.cpp best low-VRAM configuration (the commit 9b2d800 build in data/third_party), same GGUF, same n_ctx, same machine state (close other GPU users; mark runs under load invalid). CV < 3% or documented. Never loosen a gate or tolerance after seeing results. Record every lossy option, its measured quality cost and its VRAM/speed effect in docs/ENGINE.md. Keep the engine open source and write our own code; list any derived ideas in docs/DECISIONS.md and THIRD_PARTY_NOTICES.md. 16 GB RAM: compile one architecture set at a time, -j 2, memguard.
 Begin with 1) M2a step a.
+
+---
+
+# UPDATE 3.1 (append to docs/ENGINE_ROADMAP.md, commit, then do the checks below before M2a.c)
+
+Review of M2a.a/b numbers (nvidia-smi per-process peak, n_ctx 4096, f16 KV): vs llama.cpp the engine is 83% (0.5B), 105% (3B), 103% (8B) with the quantized embedding on the GPU, and 73% / 99% / 98% with host_embd. So V1 as written (<= 90%) is NOT met on 3B and 8B. Always print the ratio to llama.cpp next to every VRAM and speed number from now on.
+
+1) V1 is redefined (fixed now, not to be loosened later): (a) steady state after load and after 256 generated tokens with lazy KV: <= 90% of llama.cpp's default configuration; (b) full 4096-token context with f16 KV: <= 100% (parity or better). V2 (n_ctx 32768) and V3 stay as written. llama.cpp seems to keep the input embedding of untied models on the CPU by default: verify this from its logs or source and document it in docs/ENGINE.md, because it explains why host_embd only reaches parity.
+2) Floor model: print the exact formula and every term (weights per tensor type, KV per token x tokens, scratch, CUDA context) in docs/ENGINE.md and in `info --vram`. The "vs floor" percentages in the M2a.a report do not match the printed numbers (for example pool 681.84 vs floor 672.86 is +1.3%, not +38.22%; 3B and 8B also differ). Recompute all rows with one definition and regenerate the CSV/JSON.
+3) Close M2a.b properly: streamed parity (>= 2048 tokens, greedy 256 and 1000) for Qwen2.5-3B and Llama-3.1-8B with the quantized-embedding kernel, and for ALL THREE models with host_embd=True (use the same tolerances as M1b, do not change them); explain precisely how the output projection works for tied models when host_embd=True (0.5B, 3B shows embd=0.0) and show it is correct; measure tg256 decode (10 runs) with and without host_embd on 0.5B and 3B as well (the per-token row copy matters most for small fast models). Add a "NOT verified" section to the report.
+4) Add the VRAM-vs-tokens curve to the benchmark: VRAM after load and after 256, 1024 and 4096 tokens for BOTH engines on the 3 models (llama.cpp reserves the whole n_ctx KV at load, the engine will grow lazily).
+Then continue with M2a.c (lazy paged KV, f16/q8_0/q4_0, quality gates) exactly as in ROADMAP UPDATE 3.
