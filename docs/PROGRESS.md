@@ -1,7 +1,7 @@
 # Giggle Studio - Project Progress & Verification Log
 
-**NEXT STEP: A.4 - Measure VRAM-vs-tokens curve (after load, 256, 1024, 4096 tokens) for both engines across all 3 models**
-**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step A.3 completed; moving to Step A.4.
+**NEXT STEP: B - M2a.c: Lazy paged KV cache (blocks, f16/q8_0/q4_0 separate K/V, fused dequant in attention, prefix-cache compatible, quality gates & speed)**
+**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step A (M2a.a/b closure) completed; starting Step B (M2a.c).
 **Autonomous Mode:** Turbo Mode (Unattended 7h session).
 
 ---
@@ -465,6 +465,14 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
   - `0.5B`: `host_embd=False` `328.09 tok/s (CV=1.91%, ratio=45.66%)` vs `host_embd=True` `329.32 tok/s (CV=1.33%, ratio=46.10%)` (`m2a_b_05b_3b_quant_tg256.csv`, `m2a_b_05b_3b_host_tg256.csv`).
   - `3B`: `host_embd=False` `99.92 tok/s (CV=0.84%, ratio=38.76%)` vs `host_embd=True` `99.45 tok/s (CV=0.74%, ratio=39.20%)`.
 - **NOT verified:** Full FP16 8B PyTorch reference (>12 GB VRAM); real-world downloaded GGUF lacking `output.weight` (verified via synthetic `Q5_0` tied GGUF).
+
+### A.4 VRAM-vs-Tokens Curve Baseline (`n_ctx=4096`, `f16` KV, `docs/benchmarks/m2a_b_vram_curve.csv`)
+- Measured at `0` (after load), `256`, `1024`, and `4096` tokens (`smi_proc` MiB, `host_embd=False`):
+  - `Qwen2.5-0.5B`: `giggle-engine` `760 -> 760 -> 760 -> 760` (`kv=48.00 MiB`) vs `llama.cpp` `894 -> 914 -> 914 -> 914` (**83.15%** at 4096).
+  - `Qwen2.5-3B`: `giggle-engine` `2616 -> 2616 -> 2616 -> 2616` (`kv=144.00 MiB`) vs `llama.cpp` `2462 -> 2482 -> 2482 -> 2482` (**105.40%** at 4096).
+  - `Llama-3.1-8B`: `giggle-engine` `5562 -> 5562 -> 5562 -> 5562` (`kv=512.00 MiB`) vs `llama.cpp` `5368 -> 5388 -> 5388 -> 5388` (**103.23%** at 4096).
+- **Step A (M2a.a/b Review Closure) COMPLETE.**
+
 
 
 

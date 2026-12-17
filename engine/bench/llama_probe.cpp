@@ -35,6 +35,16 @@ static void err_log_callback(ggml_log_level level, const char * text, void * use
     }
 }
 
+static ggml_type parse_kv_type(const std::string & val) {
+    if (val == "q8_0" || val == "Q8_0") {
+        return GGML_TYPE_Q8_0;
+    }
+    if (val == "q4_0" || val == "Q4_0") {
+        return GGML_TYPE_Q4_0;
+    }
+    return GGML_TYPE_F16;
+}
+
 static llama_flash_attn_type parse_flash_attn(const std::string & val) {
     if (val == "on" || val == "1" || val == "true") {
         return LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -181,6 +191,8 @@ struct CommonArgs {
     std::string short_tokens_bin;
     std::string out_dir;
     std::string flash_attn = "auto";
+    std::string type_k = "f16";
+    std::string type_v = "f16";
     uint32_t n_ctx = 4096;
     uint32_t n_batch = 2048;
     uint32_t n_ubatch = 512;
@@ -194,6 +206,7 @@ struct CommonArgs {
     int32_t chunk_size = 64;
     int32_t gen_tokens = 1000;
     bool verbose = false;
+    bool curve = false;
 };
 
 static CommonArgs parse_args(int argc, char ** argv) {
@@ -230,6 +243,12 @@ static CommonArgs parse_args(int argc, char ** argv) {
             a.out_dir = need_val();
         } else if (flag == "--flash-attn") {
             a.flash_attn = need_val();
+        } else if (flag == "--type-k") {
+            a.type_k = need_val();
+        } else if (flag == "--type-v") {
+            a.type_v = need_val();
+        } else if (flag == "--curve") {
+            a.curve = true;
         } else if (flag == "--n-ctx") {
             a.n_ctx = static_cast<uint32_t>(std::stoul(need_val()));
         } else if (flag == "--n-batch") {
@@ -293,6 +312,8 @@ static int run_vram(const CommonArgs & a) {
     cparams.n_threads = a.n_threads;
     cparams.n_threads_batch = a.n_threads;
     cparams.flash_attn_type = parse_flash_attn(a.flash_attn);
+    cparams.type_k = parse_kv_type(a.type_k);
+    cparams.type_v = parse_kv_type(a.type_v);
     cparams.no_perf = true;
 
     llama_context * ctx = llama_init_from_model(model, cparams);
@@ -304,6 +325,68 @@ static int run_vram(const CommonArgs & a) {
 
     cudaDeviceSynchronize();
     cudaMemGetInfo(&after_load_free, &total);
+
+    if (a.curve) {
+        auto emit_ckpt = [&](int32_t tokens, size_t cur_free) {
+            long long delta = static_cast<long long>(base_free) - static_cast<long long>(cur_free);
+            printf(
+                "{\"event\": \"ckpt\", \"tokens\": %d, \"total_bytes\": %zu, "
+                "\"baseline_free_bytes\": %zu, \"free_bytes\": %zu, \"cuda_delta_bytes\": %lld}\n",
+                tokens, total, base_free, cur_free, delta
+            );
+            fflush(stdout);
+            char buf[64];
+            if (!fgets(buf, sizeof(buf), stdin)) {
+                // ignore EOF
+            }
+        };
+        emit_ckpt(0, after_load_free);
+
+        llama_batch_ext * batch = llama_batch_ext_init(ctx);
+        llama_sampler * smpl = llama_sampler_init_greedy();
+        std::vector<llama_token> seed = { 100 };
+        if (!eval_tokens(ctx, batch, seed, 0, 1, 0, false, true)) {
+            return 1;
+        }
+        llama_token curr = llama_sampler_sample(smpl, ctx, -1);
+        int32_t target_max = static_cast<int32_t>(a.n_ctx);
+        for (int32_t pos = 1; pos < target_max; ++pos) {
+            if (!eval_single_token(ctx, batch, curr, pos, true)) {
+                return 1;
+            }
+            curr = llama_sampler_sample(smpl, ctx, -1);
+            int32_t total_tok = pos + 1;
+            if (total_tok == 256 || total_tok == 1024 || total_tok == target_max) {
+                llama_synchronize(ctx);
+                cudaDeviceSynchronize();
+                size_t cur_free = 0;
+                cudaMemGetInfo(&cur_free, &total);
+                emit_ckpt(total_tok, cur_free);
+            }
+        }
+        llama_synchronize(ctx);
+        cudaDeviceSynchronize();
+        cudaMemGetInfo(&after_run_free, &total);
+        llama_batch_ext_free(batch);
+        llama_free(ctx);
+        llama_sampler_free(smpl);
+        llama_model_free(model);
+        cudaDeviceSynchronize();
+        cudaMemGetInfo(&after_unload_free, &total);
+        const long long load_delta = static_cast<long long>(base_free) - static_cast<long long>(after_load_free);
+        const long long peak_delta = static_cast<long long>(base_free) - static_cast<long long>(after_run_free);
+        const long long unload_res = static_cast<long long>(base_free) - static_cast<long long>(after_unload_free);
+        printf(
+            "{\"event\": \"done\", \"total_bytes\": %zu, \"baseline_free_bytes\": %zu, "
+            "\"after_load_free_bytes\": %zu, \"after_run_free_bytes\": %zu, "
+            "\"after_unload_free_bytes\": %zu, \"load_delta_bytes\": %lld, "
+            "\"peak_delta_bytes\": %lld, \"unload_residual_bytes\": %lld}\n",
+            total, base_free, after_load_free, after_run_free, after_unload_free,
+            load_delta, peak_delta, unload_res
+        );
+        fflush(stdout);
+        return 0;
+    }
 
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
     llama_sampler * smpl = llama_sampler_init_greedy();
@@ -387,6 +470,8 @@ static int run_bench(const CommonArgs & a) {
     cparams.n_threads = a.n_threads;
     cparams.n_threads_batch = a.n_threads;
     cparams.flash_attn_type = parse_flash_attn(a.flash_attn);
+    cparams.type_k = parse_kv_type(a.type_k);
+    cparams.type_v = parse_kv_type(a.type_v);
     cparams.no_perf = true;
     cparams.samplers = &sampler_cfg;
     cparams.n_samplers = 1;
@@ -581,6 +666,8 @@ static int run_logits(const CommonArgs & a) {
     cparams.n_threads = a.n_threads;
     cparams.n_threads_batch = a.n_threads;
     cparams.flash_attn_type = parse_flash_attn(a.flash_attn);
+    cparams.type_k = parse_kv_type(a.type_k);
+    cparams.type_v = parse_kv_type(a.type_v);
     cparams.no_perf = true;
 
     llama_context * ctx = llama_init_from_model(model, cparams);

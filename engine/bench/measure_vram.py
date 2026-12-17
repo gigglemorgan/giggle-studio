@@ -316,6 +316,232 @@ def measure_llamacpp_subprocess(
     )
 
 
+def _measure_giggle_curve_worker(
+    model_path: str, n_ctx: int, host_embd: bool = False
+) -> None:
+    """Measure GiggleEngine VRAM at checkpoints 0 (load), 256, 1024, n_ctx."""
+    from engine.python.giggle_engine import GiggleEngine, cuda_mem_get_info
+
+    pid = os.getpid()
+    cuda_mem_get_info()
+    base_free, total_bytes = cuda_mem_get_info()
+
+    engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd)
+    checkpoints: list[dict[str, float | int]] = []
+
+    def _snap(tokens: int) -> None:
+        cur_free, _ = cuda_mem_get_info()
+        bd = engine.get_vram_breakdown()
+        smi_proc = query_process_vram_mb(pid)
+        checkpoints.append(
+            {
+                "tokens": tokens,
+                "smi_proc_mb": round(smi_proc, 2),
+                "cuda_delta_mb": _mib(base_free - cur_free),
+                "total_vram_mb": _mib(total_bytes),
+                "pool_mb": _mib(bd["total_pool_bytes"]),
+                "kv_mb": _mib(bd["kv_bytes"]),
+                "scratch_mb": _mib(bd["scratch_bytes"]),
+            }
+        )
+
+    engine.reset_kv_cache()
+    _snap(0)
+
+    curr, _ = engine.prefill_sample([100], return_logits=False)
+    targets = {256, 1024, n_ctx}
+    for pos in range(1, n_ctx):
+        curr, _ = engine.decode_step(curr, pos, return_logits=False)
+        total_tok = pos + 1
+        if total_tok in targets:
+            _snap(total_tok)
+
+    engine.close()
+    del engine
+    print(json.dumps({"checkpoints": checkpoints}))
+
+
+def _measure_llamacpp_curve_subprocess(
+    model_path: str,
+    n_ctx: int,
+    flash_attn: str = "auto",
+    type_k: str = "f16",
+    type_v: str = "f16",
+    n_batch: int = 2048,
+    n_ubatch: int = 512,
+) -> list[dict[str, float | int]]:
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = f"{LLAMA_BACKEND_DIR}:{env.get('LD_LIBRARY_PATH', '')}"
+    cmd = [
+        str(LLAMA_PROBE_BIN),
+        "vram",
+        "--model",
+        model_path,
+        "--backend-dir",
+        str(LLAMA_BACKEND_DIR),
+        "--n-ctx",
+        str(n_ctx),
+        "--n-batch",
+        str(n_batch),
+        "--n-ubatch",
+        str(n_ubatch),
+        "--flash-attn",
+        flash_attn,
+        "--type-k",
+        type_k,
+        "--type-v",
+        type_v,
+        "--curve",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert proc.stdout is not None and proc.stdin is not None
+    checkpoints: list[dict[str, float | int]] = []
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        if msg.get("event") == "ckpt":
+            smi_proc = query_process_vram_mb(proc.pid)
+            checkpoints.append(
+                {
+                    "tokens": int(msg["tokens"]),
+                    "smi_proc_mb": round(smi_proc, 2),
+                    "cuda_delta_mb": _mib(int(msg["cuda_delta_bytes"])),
+                    "total_vram_mb": _mib(int(msg["total_bytes"])),
+                }
+            )
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+    proc.stdin.close()
+    stderr = proc.stderr.read() if proc.stderr else ""
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"llama_probe vram --curve failed (rc={rc}): {stderr}")
+    return checkpoints
+
+
+def _run_vram_curve(args: argparse.Namespace) -> None:
+    curve_rows: list[dict[str, Any]] = []
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+
+    for model_path in args.models:
+        p = Path(model_path)
+        if not p.is_file():
+            print(f"[WARN] Skipping missing model: {model_path}")
+            continue
+        print(f"\n=== VRAM-vs-Tokens Curve ({p.name}, n_ctx={args.n_ctx}, host_embd={args.host_embd}) ===")
+
+        g_cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--worker-giggle-curve",
+            "--single-model",
+            model_path,
+            "--n-ctx",
+            str(args.n_ctx),
+        ]
+        if args.host_embd:
+            g_cmd.append("--host-embd")
+        g_out = subprocess.check_output(g_cmd, text=True).strip()
+        g_ckpts = json.loads(g_out.splitlines()[-1])["checkpoints"]
+
+        l_by_tok: dict[int, dict[str, float | int]] = {}
+        if not args.skip_llamacpp:
+            time.sleep(1.0)
+            l_ckpts = _measure_llamacpp_curve_subprocess(
+                model_path,
+                args.n_ctx,
+                flash_attn=args.flash_attn,
+                type_k=args.type_k,
+                type_v=args.type_v,
+                n_batch=args.n_batch,
+                n_ubatch=args.n_ubatch,
+            )
+            l_by_tok = {int(c["tokens"]): c for c in l_ckpts}
+            for c in l_ckpts:
+                curve_rows.append(
+                    {
+                        "timestamp": ts,
+                        "model_name": p.name,
+                        "backend": "llama.cpp",
+                        "n_ctx": args.n_ctx,
+                        "host_embd": False,
+                        "tokens": c["tokens"],
+                        "smi_proc_mb": c["smi_proc_mb"],
+                        "cuda_delta_mb": c["cuda_delta_mb"],
+                        "pool_mb": None,
+                        "kv_mb": None,
+                        "scratch_mb": None,
+                        "vs_llamacpp_proc_pct": 100.0,
+                        "vs_llamacpp_cuda_pct": 100.0,
+                    }
+                )
+            time.sleep(1.0)
+
+        for c in g_ckpts:
+            tok = int(c["tokens"])
+            lc = l_by_tok.get(tok)
+            ratio_proc = (
+                round(float(c["smi_proc_mb"]) / float(lc["smi_proc_mb"]) * 100.0, 2)
+                if lc and float(lc["smi_proc_mb"]) > 0
+                else None
+            )
+            ratio_cuda = (
+                round(float(c["cuda_delta_mb"]) / float(lc["cuda_delta_mb"]) * 100.0, 2)
+                if lc and float(lc["cuda_delta_mb"]) > 0
+                else None
+            )
+            curve_rows.append(
+                {
+                    "timestamp": ts,
+                    "model_name": p.name,
+                    "backend": "giggle-engine",
+                    "n_ctx": args.n_ctx,
+                    "host_embd": args.host_embd,
+                    "tokens": tok,
+                    "smi_proc_mb": c["smi_proc_mb"],
+                    "cuda_delta_mb": c["cuda_delta_mb"],
+                    "pool_mb": c["pool_mb"],
+                    "kv_mb": c["kv_mb"],
+                    "scratch_mb": c["scratch_mb"],
+                    "vs_llamacpp_proc_pct": ratio_proc,
+                    "vs_llamacpp_cuda_pct": ratio_cuda,
+                }
+            )
+            l_str = f"{lc['smi_proc_mb']:.0f}" if lc else "-"
+            r_str = f"{ratio_proc:.2f}%" if ratio_proc is not None else "-"
+            print(
+                f"  tok={tok:4d} | giggle smi_proc={c['smi_proc_mb']:6.0f} MiB "
+                f"(cuda={c['cuda_delta_mb']:6.1f}, pool={c['pool_mb']:6.2f}, kv={c['kv_mb']:5.2f}) "
+                f"| llama smi_proc={l_str:>6s} MiB | ratio={r_str}"
+            )
+
+    if not curve_rows:
+        print("No curve rows recorded.")
+        sys.exit(1)
+
+    out_json = Path(args.output_json)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(curve_rows, indent=2) + "\n", encoding="utf-8")
+
+    out_csv = Path(args.output_csv)
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(curve_rows[0].keys()))
+        writer.writeheader()
+        for r in curve_rows:
+            writer.writerow(r)
+    print(f"\nSaved VRAM curve -> {out_csv} and {out_json}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Symmetric VRAM comparison (GiggleEngine vs llama.cpp at n_ctx=4096)."
@@ -325,6 +551,15 @@ def main() -> None:
     parser.add_argument("--prompt-len", type=int, default=32)
     parser.add_argument("--gen-len", type=int, default=256)
     parser.add_argument("--flash-attn", type=str, default="auto", choices=["auto", "on", "off"])
+    parser.add_argument("--type-k", type=str, default="f16", choices=["f16", "q8_0", "q4_0"])
+    parser.add_argument("--type-v", type=str, default="f16", choices=["f16", "q8_0", "q4_0"])
+    parser.add_argument("--n-batch", type=int, default=2048)
+    parser.add_argument("--n-ubatch", type=int, default=512)
+    parser.add_argument(
+        "--curve",
+        action="store_true",
+        help="Measure VRAM-vs-tokens curve at checkpoints 0 (load), 256, 1024, 4096",
+    )
     parser.add_argument(
         "--host-embd", action="store_true", help="Keep untied input embeddings on host"
     )
@@ -335,6 +570,7 @@ def main() -> None:
     )
     # Internal single-process worker mode for GiggleEngine
     parser.add_argument("--worker-giggle", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-giggle-curve", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--single-model", type=str, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -343,6 +579,18 @@ def main() -> None:
         _measure_giggle_worker(
             args.single_model, args.n_ctx, args.prompt_len, args.gen_len, host_embd=args.host_embd
         )
+        return
+    if args.worker_giggle_curve:
+        assert args.single_model is not None
+        _measure_giggle_curve_worker(
+            args.single_model,
+            args.n_ctx,
+            host_embd=args.host_embd,
+        )
+        return
+
+    if args.curve:
+        _run_vram_curve(args)
         return
 
     results: list[VRAMResult] = []
