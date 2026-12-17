@@ -1,0 +1,460 @@
+{
+  "timestamp": "2026-12-17 10:43:20",
+  "arch": {
+    "device_name": "NVIDIA GeForce RTX 5070",
+    "device_index": 0,
+    "compute_capability": "sm_120",
+    "hw_cc": 120,
+    "active_path_cc": 120,
+    "active_path_name": "sm120",
+    "force_path_env": "native",
+    "emulated": false,
+    "verification_tier": "hardware",
+    "cuda_driver_version": "13.5",
+    "cuda_runtime_version": "13.5",
+    "multi_processor_count": 48,
+    "total_global_mem_bytes": 12406095872,
+    "free_global_mem_bytes": 11347623936,
+    "shared_mem_per_block": 49152,
+    "shared_mem_per_block_optin": 101376,
+    "features": {
+      "cp_async": true,
+      "native_bf16": true,
+      "dp4a": true,
+      "fp8_tc": true,
+      "fp4_tc": true
+    }
+  },
+  "d2d_bandwidth": {
+    "buffer_mb": 128.0,
+    "iters": 50.0,
+    "kernel_uint4_gbps": 588.1245052433527,
+    "cuda_memcpy_d2d_gbps": 598.9655099482992,
+    "peak_gbps": 598.9655099482992
+  },
+  "models": [
+    {
+      "model_name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "profile": {
+        "prompt_len": 32,
+        "profiled_tokens": 64,
+        "total_gpu_ms_per_tok": 2.6568444930016994,
+        "wall_ms_per_tok": 2.6616726875000003,
+        "categories": [
+          {
+            "category": "embd_lookup",
+            "calls_per_token": 1,
+            "quant_types": "Q5_0",
+            "avg_ms": 0.03282300011778716,
+            "pct_gpu_time": 1.2354129195082764,
+            "bytes_per_token": 2408,
+            "achieved_gbps": 0.07336319018245614,
+            "pct_of_peak": 0.012248316299345618
+          },
+          {
+            "category": "rmsnorm",
+            "calls_per_token": 49,
+            "quant_types": "-",
+            "avg_ms": 0.2078224990000308,
+            "pct_gpu_time": 7.822155174962206,
+            "bytes_per_token": 263424,
+            "achieved_gbps": 1.2675432220645222,
+            "pct_of_peak": 0.2116220718909061
+          },
+          {
+            "category": "q_proj",
+            "calls_per_token": 24,
+            "quant_types": "Q5_0",
+            "avg_ms": 0.19071850027830806,
+            "pct_gpu_time": 7.178384010832134,
+            "bytes_per_token": 13332480,
+            "achieved_gbps": 69.90658997708367,
+            "pct_of_peak": 11.671221266666553
+          },
+          {
+            "category": "k_proj",
+            "calls_per_token": 24,
+            "quant_types": "Q5_0",
+            "avg_ms": 0.1076505007877131,
+            "pct_gpu_time": 4.051817901697728,
+            "bytes_per_token": 1941504,
+            "achieved_gbps": 18.035252839451697,
+            "pct_of_peak": 3.0110670046775216
+          },
+          {
+            "category": "v_proj",
+            "calls_per_token": 24,
+            "quant_types": "Q5_0+Q8_0",
+            "avg_ms": 0.09940049995566369,
+            "pct_gpu_time": 3.7412991320151043,
+            "bytes_per_token": 2457600,
+            "achieved_gbps": 24.724221720174253,
+            "pct_of_peak": 4.127820602276143
+          },
+          {
+            "category": "rope_kv",
+            "calls_per_token": 24,
+            "quant_types": "-",
+            "avg_ms": 0.10723499913365231,
+            "pct_gpu_time": 4.0361789866180064,
+            "bytes_per_token": 110592,
+            "achieved_gbps": 1.031305085965112,
+            "pct_of_peak": 0.1721810469611399
+          },
+          {
+            "category": "attention",
+            "calls_per_token": 24,
+            "quant_types": "-",
+            "avg_ms": 0.2799395016336348,
+            "pct_gpu_time": 10.53654071102067,
+            "bytes_per_token": 878592,
+            "achieved_gbps": 3.1385066947423508,
+            "pct_of_peak": 0.5239878828771387
+          },
+          {
+            "category": "o_proj",
+            "calls_per_token": 24,
+            "quant_types": "Q5_0",
+            "avg_ms": 0.16221750152180903,
+            "pct_gpu_time": 6.10564532282941,
+            "bytes_per_token": 13375488,
+            "achieved_gbps": 82.45403778581658,
+            "pct_of_peak": 13.766074409348503
+          },
+          {
+            "category": "gate_proj",
+            "calls_per_token": 24,
+            "quant_types": "Q5_0",
+            "avg_ms": 0.41322099894750863,
+            "pct_gpu_time": 15.55307433445802,
+            "bytes_per_token": 72185856,
+            "achieved_gbps": 174.6906768626484,
+            "pct_of_peak": 29.165398334492938
+          },
+          {
+            "category": "up_proj",
+            "calls_per_token": 24,
+            "quant_types": "Q5_0",
+            "avg_ms": 0.4218784994300222,
+            "pct_gpu_time": 15.878930834728097,
+            "bytes_per_token": 72185856,
+            "achieved_gbps": 171.1057949090236,
+            "pct_of_peak": 28.56688608394044
+          },
+          {
+            "category": "swiglu",
+            "calls_per_token": 24,
+            "quant_types": "-",
+            "avg_ms": 0.059881999710341915,
+            "pct_gpu_time": 2.2538767273762157,
+            "bytes_per_token": 700416,
+            "achieved_gbps": 11.696603376440596,
+            "pct_of_peak": 1.9528008177716625
+          },
+          {
+            "category": "down_proj",
+            "calls_per_token": 24,
+            "quant_types": "Q4_K+Q6_K",
+            "avg_ms": 0.29284050298156217,
+            "pct_gpu_time": 11.022116791288425,
+            "bytes_per_token": 72637440,
+            "achieved_gbps": 248.04437658192862,
+            "pct_of_peak": 41.41213015810193
+          },
+          {
+            "category": "lm_head_argmax",
+            "calls_per_token": 1,
+            "quant_types": "Q8_0",
+            "avg_ms": 0.2812155010178685,
+            "pct_gpu_time": 10.584567586044587,
+            "bytes_per_token": 144644864,
+            "achieved_gbps": 514.3559422451938,
+            "pct_of_peak": 85.87405012512178
+          }
+        ]
+      }
+    },
+    {
+      "model_name": "qwen2.5-3b-instruct-q4_k_m.gguf",
+      "profile": {
+        "prompt_len": 32,
+        "profiled_tokens": 64,
+        "total_gpu_ms_per_tok": 6.577236533164978,
+        "wall_ms_per_tok": 6.582533921875,
+        "categories": [
+          {
+            "category": "embd_lookup",
+            "calls_per_token": 1,
+            "quant_types": "Q4_K",
+            "avg_ms": 0.05259400000795722,
+            "pct_gpu_time": 0.7996367432242685,
+            "bytes_per_token": 5248,
+            "achieved_gbps": 0.09978324522200256,
+            "pct_of_peak": 0.016659263941694327
+          },
+          {
+            "category": "rmsnorm",
+            "calls_per_token": 73,
+            "quant_types": "-",
+            "avg_ms": 0.46976000215363456,
+            "pct_gpu_time": 7.14220934255477,
+            "bytes_per_token": 897024,
+            "achieved_gbps": 1.9095367759867925,
+            "pct_of_peak": 0.3188057983758727
+          },
+          {
+            "category": "q_proj",
+            "calls_per_token": 36,
+            "quant_types": "Q4_K",
+            "avg_ms": 0.37354649750341196,
+            "pct_gpu_time": 5.679383668503415,
+            "bytes_per_token": 85229568,
+            "achieved_gbps": 228.16321012144283,
+            "pct_of_peak": 38.09287952842846
+          },
+          {
+            "category": "k_proj",
+            "calls_per_token": 36,
+            "quant_types": "Q4_K",
+            "avg_ms": 0.1561700017664407,
+            "pct_gpu_time": 2.374401482734747,
+            "bytes_per_token": 10782720,
+            "achieved_gbps": 69.04475813559921,
+            "pct_of_peak": 11.527334544114057
+          },
+          {
+            "category": "v_proj",
+            "calls_per_token": 36,
+            "quant_types": "Q4_K+Q6_K",
+            "avg_ms": 0.15731100010088994,
+            "pct_gpu_time": 2.391749168631337,
+            "bytes_per_token": 13215744,
+            "achieved_gbps": 84.01029801809285,
+            "pct_of_peak": 14.02589909147596
+          },
+          {
+            "category": "rope_kv",
+            "calls_per_token": 36,
+            "quant_types": "-",
+            "avg_ms": 0.14715899985822034,
+            "pct_gpu_time": 2.237398626553684,
+            "bytes_per_token": 368640,
+            "achieved_gbps": 2.5050455653759847,
+            "pct_of_peak": 0.41822868324959345
+          },
+          {
+            "category": "attention",
+            "calls_per_token": 36,
+            "quant_types": "-",
+            "avg_ms": 0.42737300141743617,
+            "pct_gpu_time": 6.4977593441022785,
+            "bytes_per_token": 2672640,
+            "achieved_gbps": 6.25364726160954,
+            "pct_of_peak": 1.0440746850598017
+          },
+          {
+            "category": "o_proj",
+            "calls_per_token": 36,
+            "quant_types": "Q4_K",
+            "avg_ms": 0.37339449719002005,
+            "pct_gpu_time": 5.677072662769845,
+            "bytes_per_token": 85377024,
+            "achieved_gbps": 228.6509968478505,
+            "pct_of_peak": 38.17431772784161
+          },
+          {
+            "category": "gate_proj",
+            "calls_per_token": 36,
+            "quant_types": "Q4_K",
+            "avg_ms": 1.0938745029852726,
+            "pct_gpu_time": 16.631217342869352,
+            "bytes_per_token": 457463808,
+            "achieved_gbps": 418.205019635748,
+            "pct_of_peak": 69.82121886648301
+          },
+          {
+            "category": "up_proj",
+            "calls_per_token": 36,
+            "quant_types": "Q4_K",
+            "avg_ms": 1.1369725087715778,
+            "pct_gpu_time": 17.28647742921395,
+            "bytes_per_token": 457463808,
+            "achieved_gbps": 402.3525674286169,
+            "pct_of_peak": 67.17458029650935
+          },
+          {
+            "category": "swiglu",
+            "calls_per_token": 36,
+            "quant_types": "-",
+            "avg_ms": 0.08760049999727926,
+            "pct_gpu_time": 1.331873949728941,
+            "bytes_per_token": 2377728,
+            "achieved_gbps": 27.142858774480153,
+            "pct_of_peak": 4.531622993922143
+          },
+          {
+            "category": "down_proj",
+            "calls_per_token": 36,
+            "quant_types": "Q4_K+Q6_K",
+            "avg_ms": 1.4641250141430646,
+            "pct_gpu_time": 22.260488987439913,
+            "bytes_per_token": 562231296,
+            "achieved_gbps": 384.00497947169316,
+            "pct_of_peak": 64.11136753180317
+          },
+          {
+            "category": "lm_head_argmax",
+            "calls_per_token": 1,
+            "quant_types": "Q6_K",
+            "avg_ms": 0.6373560037463903,
+            "pct_gpu_time": 9.69033119810416,
+            "bytes_per_token": 255256576,
+            "achieved_gbps": 400.4929340895781,
+            "pct_of_peak": 66.8641061025613
+          }
+        ]
+      }
+    },
+    {
+      "model_name": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+      "profile": {
+        "prompt_len": 32,
+        "profiled_tokens": 64,
+        "total_gpu_ms_per_tok": 12.225926473736763,
+        "wall_ms_per_tok": 12.231135625000002,
+        "categories": [
+          {
+            "category": "embd_lookup",
+            "calls_per_token": 1,
+            "quant_types": "Q4_K",
+            "avg_ms": 0.046459999968647026,
+            "pct_gpu_time": 0.3800121002563732,
+            "bytes_per_token": 10496,
+            "achieved_gbps": 0.22591476554203832,
+            "pct_of_peak": 0.03771749153996172
+          },
+          {
+            "category": "rmsnorm",
+            "calls_per_token": 65,
+            "quant_types": "-",
+            "avg_ms": 0.4226330020901514,
+            "pct_gpu_time": 3.4568586928609,
+            "bytes_per_token": 1597440,
+            "achieved_gbps": 3.7797332250434423,
+            "pct_of_peak": 0.6310435513005911
+          },
+          {
+            "category": "q_proj",
+            "calls_per_token": 32,
+            "quant_types": "Q4_K",
+            "avg_ms": 0.8064755055238493,
+            "pct_gpu_time": 6.596436738404138,
+            "bytes_per_token": 302514176,
+            "achieved_gbps": 375.106465017187,
+            "pct_of_peak": 62.62572031060103
+          },
+          {
+            "category": "k_proj",
+            "calls_per_token": 32,
+            "quant_types": "Q4_K",
+            "avg_ms": 0.3345084960164968,
+            "pct_gpu_time": 2.7360584634225824,
+            "bytes_per_token": 75825152,
+            "achieved_gbps": 226.6763113731514,
+            "pct_of_peak": 37.84463505965767
+          },
+          {
+            "category": "v_proj",
+            "calls_per_token": 32,
+            "quant_types": "Q4_K+Q6_K",
+            "avg_ms": 0.33642449748003855,
+            "pct_gpu_time": 2.751730089353408,
+            "bytes_per_token": 93126656,
+            "achieved_gbps": 276.81294524494484,
+            "pct_of_peak": 46.215172768268154
+          },
+          {
+            "category": "rope_kv",
+            "calls_per_token": 32,
+            "quant_types": "-",
+            "avg_ms": 0.14030449948768364,
+            "pct_gpu_time": 1.147598096463937,
+            "bytes_per_token": 786432,
+            "achieved_gbps": 5.605180182186783,
+            "pct_of_peak": 0.9358101742236551
+          },
+          {
+            "category": "attention",
+            "calls_per_token": 32,
+            "quant_types": "-",
+            "avg_ms": 0.39291750099073397,
+            "pct_gpu_time": 3.213805529051588,
+            "bytes_per_token": 8978432,
+            "achieved_gbps": 22.850679792478207,
+            "pct_of_peak": 3.8150243065666007
+          },
+          {
+            "category": "o_proj",
+            "calls_per_token": 32,
+            "quant_types": "Q4_K",
+            "avg_ms": 0.8155030068883207,
+            "pct_gpu_time": 6.670275734441483,
+            "bytes_per_token": 302776320,
+            "achieved_gbps": 371.2755409146686,
+            "pct_of_peak": 61.986130210855706
+          },
+          {
+            "category": "gate_proj",
+            "calls_per_token": 32,
+            "quant_types": "Q4_K",
+            "avg_ms": 2.435255026211962,
+            "pct_gpu_time": 19.918776965028194,
+            "bytes_per_token": 1058144256,
+            "achieved_gbps": 434.510654781788,
+            "pct_of_peak": 72.54351837709211
+          },
+          {
+            "category": "up_proj",
+            "calls_per_token": 32,
+            "quant_types": "Q4_K",
+            "avg_ms": 2.419875508523546,
+            "pct_gpu_time": 19.792982672698255,
+            "bytes_per_token": 1058144256,
+            "achieved_gbps": 437.2721870496603,
+            "pct_of_peak": 73.00456867498168
+          },
+          {
+            "category": "swiglu",
+            "calls_per_token": 32,
+            "quant_types": "-",
+            "avg_ms": 0.13092849996246514,
+            "pct_gpu_time": 1.0709086157496563,
+            "bytes_per_token": 2752512,
+            "achieved_gbps": 21.023016385195707,
+            "pct_of_peak": 3.509887637271526
+          },
+          {
+            "category": "down_proj",
+            "calls_per_token": 32,
+            "quant_types": "Q4_K+Q6_K",
+            "avg_ms": 2.934154049726203,
+            "pct_gpu_time": 23.99944131865371,
+            "bytes_per_token": 1300627456,
+            "achieved_gbps": 443.2717007893183,
+            "pct_of_peak": 74.00621461953295
+          },
+          {
+            "category": "lm_head_argmax",
+            "calls_per_token": 1,
+            "quant_types": "Q6_K",
+            "avg_ms": 1.0104869985952973,
+            "pct_gpu_time": 8.265115946558197,
+            "bytes_per_token": 430948352,
+            "achieved_gbps": 426.4758998374762,
+            "pct_of_peak": 71.2020797114492
+          }
+        ]
+      }
+    }
+  ]
+}

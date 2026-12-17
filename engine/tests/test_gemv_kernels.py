@@ -135,10 +135,17 @@ def test_q4_k_q8_1_dp4a_against_ggml() -> None:
     lib = ctypes.CDLL(str(LIB_PATH))
     cudart = ctypes.CDLL("libcudart.so")
     lib.launch_quantize_q8_1.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
-    lib.launch_gemv_q4_k_q8_1.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
-    ]
+    for fn_name in (
+        "launch_gemv_q5_0_q8_1",
+        "launch_gemv_q8_0_q8_1",
+        "launch_gemv_q4_k_q8_1",
+        "launch_gemv_q6_k_q8_1",
+    ):
+        fn = getattr(lib, fn_name)
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+        ]
 
     def cuda_malloc(n: int) -> ctypes.c_void_p:
         p = ctypes.c_void_p()
@@ -147,10 +154,17 @@ def test_q4_k_q8_1_dp4a_against_ggml() -> None:
 
     reader = gguf.GGUFReader(str(MODEL_PATH))
     rng = np.random.default_rng(1234)
+    target_tensors = {
+        "blk.0.attn_v.weight",     # Q8_0
+        "blk.0.attn_q.weight",     # Q5_0
+        "blk.0.ffn_down.weight",   # Q4_K
+        "blk.11.ffn_down.weight",  # Q6_K
+    }
     tested = 0
     for t in reader.tensors:
-        if int(t.tensor_type) != 12 or "ffn_down" not in t.name:
+        if t.name not in target_tensors:
             continue
+        t_type = int(t.tensor_type)
         k_dim, m_dim = int(t.shape[0]), int(t.shape[1])
         deq = gguf.quants.dequantize(t.data, t.tensor_type)
         x = rng.normal(0.0, 1.0, size=(k_dim,)).astype(np.float16)
@@ -167,7 +181,16 @@ def test_q4_k_q8_1_dp4a_against_ggml() -> None:
             assert cudart.cudaMemcpy(d_w, raw.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(raw.nbytes), 1) == 0
             assert cudart.cudaMemcpy(d_x, x.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(x.nbytes), 1) == 0
             lib.launch_quantize_q8_1(d_x, d_q8, k_dim, None)
-            lib.launch_gemv_q4_k_q8_1(d_w, d_q8, None, None, d_y, m_dim, k_dim, None)
+            if t_type == 6:
+                lib.launch_gemv_q5_0_q8_1(d_w, d_q8, None, None, d_y, m_dim, k_dim, None)
+            elif t_type == 8:
+                lib.launch_gemv_q8_0_q8_1(d_w, d_q8, None, None, d_y, m_dim, k_dim, None)
+            elif t_type == 12:
+                lib.launch_gemv_q4_k_q8_1(d_w, d_q8, None, None, d_y, m_dim, k_dim, None)
+            elif t_type == 14:
+                lib.launch_gemv_q6_k_q8_1(d_w, d_q8, None, None, d_y, m_dim, k_dim, None)
+            else:
+                continue
             assert cudart.cudaDeviceSynchronize() == 0
             assert cudart.cudaMemcpy(y_gpu.ctypes.data_as(ctypes.c_void_p), d_y, ctypes.c_size_t(y_gpu.nbytes), 2) == 0
         finally:
@@ -178,10 +201,9 @@ def test_q4_k_q8_1_dp4a_against_ggml() -> None:
 
         y_f32 = y_gpu.astype(np.float32)
         cos = float(np.dot(y_f32, ref_y) / ((np.linalg.norm(y_f32) + 1e-12) * (np.linalg.norm(ref_y) + 1e-12)))
-        assert cos > 0.999, f"{t.name} dp4a cosine sim too low: {cos}"
+        assert cos > 0.999, f"{t.name} (type={t_type}) dp4a cosine sim too low: {cos}"
         tested += 1
-        break
-    assert tested > 0
+    assert tested == len(target_tensors)
 
 
 if __name__ == "__main__":

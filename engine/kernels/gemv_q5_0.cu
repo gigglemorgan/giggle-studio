@@ -1,5 +1,6 @@
 #include "giggle_cuda_common.cuh"
 #include "giggle_arch.cuh"
+#include "giggle_q8_1.cuh"
 
 #define QK5_0 32
 
@@ -139,6 +140,146 @@ __global__ void gemv_q5_0_f32_kernel(
     }
 }
 
+__device__ __forceinline__ float q5_0_oct_dot_q8_1_lane(
+    const block_q5_0* __restrict__ row_blocks,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    int b,
+    int num_blocks,
+    int lane
+) {
+    // 4 lanes per block_q5_0 -> 8 blocks per warp
+    int b_idx = b + (lane >> 2);
+    int sub = lane & 3;
+    if (b_idx >= num_blocks) return 0.0f;
+
+    const block_q5_0& blk = row_blocks[b_idx];
+    float d = __half2float(blk.d);
+    int j = sub * 4;
+
+    uint32_t qh;
+    memcpy(&qh, blk.qh, sizeof(uint32_t));
+    uint32_t qs4;
+    memcpy(&qs4, blk.qs + j, sizeof(uint32_t));
+
+    uint32_t hlo_bits = (qh >> j) & 0xFu;
+    uint32_t hhi_bits = (qh >> (j + 16)) & 0xFu;
+    uint32_t hlo_4 = ((hlo_bits & 1u) << 4) | ((hlo_bits & 2u) << 11)
+                   | ((hlo_bits & 4u) << 18) | ((hlo_bits & 8u) << 25);
+    uint32_t hhi_4 = ((hhi_bits & 1u) << 4) | ((hhi_bits & 2u) << 11)
+                   | ((hhi_bits & 4u) << 18) | ((hhi_bits & 8u) << 25);
+
+    int w_lo = (int)((qs4 & 0x0F0F0F0Fu) | hlo_4);
+    int w_hi = (int)(((qs4 >> 4) & 0x0F0F0F0Fu) | hhi_4);
+
+    const giggle_block_q8_1& xb = x_q8[b_idx];
+    int x_lo = *reinterpret_cast<const int*>(xb.qs + j);
+    int x_hi = *reinterpret_cast<const int*>(xb.qs + j + 16);
+
+    int dot_u = __dp4a(w_lo, x_lo, 0) + __dp4a(w_hi, x_hi, 0);
+    float acc = (d * xb.d) * (float)dot_u;
+    if (sub == 0) {
+        acc -= 16.0f * d * xb.s;
+    }
+    return acc;
+}
+
+template <int ArchPath>
+__global__ void gemv_q5_0_q8_1_kernel(
+    const void* __restrict__ W_blocks,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    const half* __restrict__ bias,
+    const half* __restrict__ residual,
+    half* __restrict__ y,
+    int M,
+    int K
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane = threadIdx.x % WARP_SIZE;
+    if (warp_id >= M) return;
+
+    int num_blocks = K / QK5_0;
+    const block_q5_0* row_blocks = ((const block_q5_0*)W_blocks) + (size_t)warp_id * num_blocks;
+
+    float acc = 0.0f;
+    for (int b = 0; b < num_blocks; b += 8) {
+        acc += q5_0_oct_dot_q8_1_lane(row_blocks, x_q8, b, num_blocks, lane);
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += __half2float(bias[warp_id]);
+        if (residual) acc += __half2float(residual[warp_id]);
+        y[warp_id] = __float2half(acc);
+    }
+}
+
+template <int ArchPath>
+__global__ void gemv_q5_0_q8_1_multirow_block_kernel(
+    const void* __restrict__ W_blocks,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    const half* __restrict__ bias,
+    const half* __restrict__ residual,
+    half* __restrict__ y,
+    int M,
+    int K
+) {
+    int row = blockIdx.x;
+    if (row >= M) return;
+
+    int num_blocks = K / QK5_0;
+    const block_q5_0* row_blocks = ((const block_q5_0*)W_blocks) + (size_t)row * num_blocks;
+
+    constexpr int num_warps = GiggleArchTraits<ArchPath>::gemv_threads_per_block / WARP_SIZE;
+    int wid = threadIdx.x / WARP_SIZE;
+    int lane = threadIdx.x % WARP_SIZE;
+
+    float acc = 0.0f;
+    for (int b = wid * 8; b < num_blocks; b += num_warps * 8) {
+        acc += q5_0_oct_dot_q8_1_lane(row_blocks, x_q8, b, num_blocks, lane);
+    }
+
+    acc = warp_reduce_sum(acc);
+    __shared__ float smem[8];
+    if (lane == 0) smem[wid] = acc;
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; ++w) total += smem[w];
+        if (bias) total += __half2float(bias[row]);
+        if (residual) total += __half2float(residual[row]);
+        y[row] = __float2half(total);
+    }
+}
+
+template <int ArchPath>
+static inline void launch_gemv_q5_0_q8_1_arch(
+    const void* W_blocks,
+    const void* x_q8,
+    const half* bias,
+    const half* residual,
+    half* y,
+    int M,
+    int K,
+    cudaStream_t stream
+) {
+    constexpr int threads_per_block = GiggleArchTraits<ArchPath>::gemv_threads_per_block;
+    constexpr int warps_per_block = threads_per_block / WARP_SIZE;
+    int num_octs = (K / QK5_0 + 7) / 8;
+
+    if (M <= 1024 && num_octs >= warps_per_block) {
+        gemv_q5_0_q8_1_multirow_block_kernel<ArchPath><<<M, threads_per_block, 0, stream>>>(
+            W_blocks, (const giggle_block_q8_1*)x_q8, bias, residual, y, M, K
+        );
+    } else {
+        int num_blocks = (M + warps_per_block - 1) / warps_per_block;
+        gemv_q5_0_q8_1_kernel<ArchPath><<<num_blocks, threads_per_block, 0, stream>>>(
+            W_blocks, (const giggle_block_q8_1*)x_q8, bias, residual, y, M, K
+        );
+    }
+}
+
 template <int ArchPath>
 static inline void launch_gemv_q5_0_arch(
     const void* W_blocks,
@@ -187,6 +328,28 @@ void launch_gemv_q5_0(
         launch_gemv_q5_0_arch<89>(W_blocks, x, bias, residual, y, M, K, stream);
     } else {
         launch_gemv_q5_0_arch<120>(W_blocks, x, bias, residual, y, M, K, stream);
+    }
+}
+
+void launch_gemv_q5_0_q8_1(
+    const void* W_blocks,
+    const void* x_q8,
+    const half* bias,
+    const half* residual,
+    half* y,
+    int M,
+    int K,
+    cudaStream_t stream
+) {
+    int path = giggle_active_arch_path();
+    if (path == 75) {
+        launch_gemv_q5_0_q8_1_arch<75>(W_blocks, x_q8, bias, residual, y, M, K, stream);
+    } else if (path == 80) {
+        launch_gemv_q5_0_q8_1_arch<80>(W_blocks, x_q8, bias, residual, y, M, K, stream);
+    } else if (path == 89) {
+        launch_gemv_q5_0_q8_1_arch<89>(W_blocks, x_q8, bias, residual, y, M, K, stream);
+    } else {
+        launch_gemv_q5_0_q8_1_arch<120>(W_blocks, x_q8, bias, residual, y, M, K, stream);
     }
 }
 
