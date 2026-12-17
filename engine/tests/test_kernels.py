@@ -172,3 +172,48 @@ def test_greedy_sampler_matches_argmax() -> None:
     cuda_free(d_logits)
     cuda_free(d_out)
     assert sampled == target_idx
+
+
+@pytest.mark.skipif(not HAVE_CUDA, reason="CUDA or libgiggle_engine.so not available")
+def test_rmsnorm_q8_1_fused_matches_pytorch() -> None:
+    lib.launch_rmsnorm_q8_1.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int32, ctypes.c_float, ctypes.c_void_p,
+    ]
+    torch.manual_seed(77)
+    hidden = 896
+    eps = 1e-6
+    x_pt = torch.randn(hidden, dtype=torch.float32)
+    w_pt = torch.randn(hidden, dtype=torch.float32)
+    ref = (x_pt * torch.rsqrt(x_pt.pow(2).mean() + eps) * w_pt).numpy()
+
+    x_np = x_pt.half().numpy()
+    w_np = w_pt.half().numpy()
+    out_fp16 = np.zeros(hidden, dtype=np.float16)
+    q8_buf = np.zeros((hidden // 32) * 48, dtype=np.uint8)
+    d_x, d_w, d_o, d_q8 = cuda_malloc(x_np.nbytes), cuda_malloc(w_np.nbytes), cuda_malloc(out_fp16.nbytes), cuda_malloc(q8_buf.nbytes)
+    try:
+        cuda_memcpy_h2d(d_x, x_np)
+        cuda_memcpy_h2d(d_w, w_np)
+        lib.launch_rmsnorm_q8_1(d_x, d_w, d_o, d_q8, hidden, ctypes.c_float(eps), None)
+        cudart.cudaDeviceSynchronize()
+        cuda_memcpy_d2h(out_fp16, d_o)
+        cuda_memcpy_d2h(q8_buf, d_q8)
+    finally:
+        cuda_free(d_x)
+        cuda_free(d_w)
+        cuda_free(d_o)
+        cuda_free(d_q8)
+
+    assert np.max(np.abs(ref - out_fp16.astype(np.float32))) < 0.01
+    # Verify Q8_1 blocks dequantize accurately
+    deq = np.zeros(hidden, dtype=np.float32)
+    for b in range(hidden // 32):
+        blk = q8_buf[b * 48 : (b + 1) * 48]
+        d = float(blk[:4].view(np.float32)[0])
+        s = float(blk[4:8].view(np.float32)[0])
+        qs = blk[16:48].view(np.int8).astype(np.float32)
+        assert abs(d * float(qs.sum()) - s) < 1e-3
+        deq[b * 32 : (b + 1) * 32] = d * qs
+    cos = float(np.dot(ref, deq) / (np.linalg.norm(ref) * np.linalg.norm(deq)))
+    assert cos > 0.9999

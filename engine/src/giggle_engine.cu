@@ -12,6 +12,7 @@
 // Kernel declarations
 extern "C" {
 void launch_rmsnorm_fp16(const half* input, const half* weight, half* output, int batch_size, int hidden_size, float eps, cudaStream_t stream);
+void launch_rmsnorm_q8_1(const half* input, const half* weight, half* output_fp16, void* output_q8, int hidden_size, float eps, cudaStream_t stream);
 void launch_rope_ex(half* q, half* k, const half* v, half* k_cache, half* v_cache, int pos, int num_q_heads, int num_kv_heads, int head_dim, float freq_base, int rope_type, const float* freq_factors, cudaStream_t stream);
 void launch_rope_paged(half* q, half* k, const half* v, void* const* k_pages, void* const* v_pages, int layer_idx, int pos, int num_q_heads, int num_kv_heads, int head_dim, float freq_base, int rope_type, const float* freq_factors, int kv_type_k, int kv_type_v, cudaStream_t stream);
 void launch_swiglu(const half* gate, const half* up, half* output, int total_elements, cudaStream_t stream);
@@ -1031,21 +1032,30 @@ int32_t giggle_decode_step(
     for (int l = 0; l < model->config.num_hidden_layers; ++l) {
         auto& layer = model->layers[l];
 
-        // 2a. Pre-attention RMSNorm
-        launch_rmsnorm_fp16(
-            model->d_act_x,
-            layer.d_attn_norm,
-            model->d_act_norm,
-            1, hidden, eps, st
-        );
-
-        // 2b. Q, K, V projections
+        // 2a-b. Fused Pre-attention RMSNorm (+ Q8_1 quantization) and Q, K, V projections
+        const bool qkv_uses_q8 = is_q8_1_quant_supported(layer.q_weight.type) ||
+                                 is_q8_1_quant_supported(layer.k_weight.type) ||
+                                 is_q8_1_quant_supported(layer.v_weight.type);
+        const bool qkv_needs_fp16 = (layer.q_weight.type == 1 || layer.k_weight.type == 1 || layer.v_weight.type == 1);
         const void* qkv_q8 = nullptr;
-        if (is_q8_1_quant_supported(layer.q_weight.type) ||
-            is_q8_1_quant_supported(layer.k_weight.type) ||
-            is_q8_1_quant_supported(layer.v_weight.type)) {
-            launch_quantize_q8_1(model->d_act_norm, model->d_act_q8_1, hidden, st);
+        if (qkv_uses_q8 && (hidden % QK8_1 == 0)) {
+            launch_rmsnorm_q8_1(
+                model->d_act_x,
+                layer.d_attn_norm,
+                qkv_needs_fp16 ? model->d_act_norm : nullptr,
+                model->d_act_q8_1,
+                hidden,
+                eps,
+                st
+            );
             qkv_q8 = model->d_act_q8_1;
+        } else {
+            launch_rmsnorm_fp16(
+                model->d_act_x,
+                layer.d_attn_norm,
+                model->d_act_norm,
+                1, hidden, eps, st
+            );
         }
         dispatch_gemv(layer.q_weight, model->d_act_norm, qkv_q8, layer.d_q_bias, nullptr, model->d_act_q, st);
         dispatch_gemv(layer.k_weight, model->d_act_norm, qkv_q8, layer.d_k_bias, nullptr, model->d_act_k, st);
@@ -1089,26 +1099,35 @@ int32_t giggle_decode_step(
 
         // 2e. Output projection + Residual addition: d_act_x += attn_out @ W_o
         const void* o_q8 = nullptr;
-        if (is_q8_1_quant_supported(layer.o_weight.type)) {
+        if (is_q8_1_quant_supported(layer.o_weight.type) && (layer.o_weight.K % QK8_1 == 0)) {
             launch_quantize_q8_1(model->d_act_attn_out, model->d_act_q8_1, layer.o_weight.K, st);
             o_q8 = model->d_act_q8_1;
         }
         dispatch_gemv(layer.o_weight, model->d_act_attn_out, o_q8, nullptr, model->d_act_x, model->d_act_x, st);
 
-        // 2f. Pre-FFN RMSNorm
-        launch_rmsnorm_fp16(
-            model->d_act_x,
-            layer.d_ffn_norm,
-            model->d_act_norm,
-            1, hidden, eps, st
-        );
-
-        // 2g. Gate and Up projections
+        // 2f-g. Fused Pre-FFN RMSNorm (+ Q8_1 quantization) and Gate, Up projections
+        const bool ffn_uses_q8 = is_q8_1_quant_supported(layer.gate_weight.type) ||
+                                 is_q8_1_quant_supported(layer.up_weight.type);
+        const bool ffn_needs_fp16 = (layer.gate_weight.type == 1 || layer.up_weight.type == 1);
         const void* ffn_q8 = nullptr;
-        if (is_q8_1_quant_supported(layer.gate_weight.type) ||
-            is_q8_1_quant_supported(layer.up_weight.type)) {
-            launch_quantize_q8_1(model->d_act_norm, model->d_act_q8_1, hidden, st);
+        if (ffn_uses_q8 && (hidden % QK8_1 == 0)) {
+            launch_rmsnorm_q8_1(
+                model->d_act_x,
+                layer.d_ffn_norm,
+                ffn_needs_fp16 ? model->d_act_norm : nullptr,
+                model->d_act_q8_1,
+                hidden,
+                eps,
+                st
+            );
             ffn_q8 = model->d_act_q8_1;
+        } else {
+            launch_rmsnorm_fp16(
+                model->d_act_x,
+                layer.d_ffn_norm,
+                model->d_act_norm,
+                1, hidden, eps, st
+            );
         }
         dispatch_gemv(layer.gate_weight, model->d_act_norm, ffn_q8, nullptr, nullptr, model->d_act_gate, st);
         dispatch_gemv(layer.up_weight, model->d_act_norm, ffn_q8, nullptr, nullptr, model->d_act_up, st);
@@ -1124,27 +1143,26 @@ int32_t giggle_decode_step(
 
         // 2i. Down projection + Residual addition: d_act_x += mlp_out @ W_down
         const void* down_q8 = nullptr;
-        if (is_q8_1_quant_supported(layer.down_weight.type)) {
+        if (is_q8_1_quant_supported(layer.down_weight.type) && (inter % QK8_1 == 0)) {
             launch_quantize_q8_1(model->d_act_gate, model->d_act_q8_1, inter, st);
             down_q8 = model->d_act_q8_1;
         }
         dispatch_gemv(layer.down_weight, model->d_act_gate, down_q8, nullptr, model->d_act_x, model->d_act_x, st);
     }
 
-    // 3. Final Output Norm
-    launch_rmsnorm_fp16(
-        model->d_act_x,
-        model->d_output_norm,
-        model->d_act_norm,
-        1, hidden, eps, st
-    );
-
-    // 4. LM Head + Greedy Sampling
+    // 3-4. Final Output Norm (+ Q8_1) & LM Head + Greedy Sampling
     int next_token = 0;
     if (!out_logits) {
-        // Fused LM head + block argmax: zero vocab_size logits allocation, only 4B token id leaves GPU
-        if (is_q8_1_quant_supported(model->output_weight.type)) {
-            launch_quantize_q8_1(model->d_act_norm, model->d_act_q8_1, hidden, st);
+        if (is_q8_1_quant_supported(model->output_weight.type) && (hidden % QK8_1 == 0)) {
+            launch_rmsnorm_q8_1(
+                model->d_act_x,
+                model->d_output_norm,
+                nullptr,
+                model->d_act_q8_1,
+                hidden,
+                eps,
+                st
+            );
             int32_t lm_wtype = (model->output_weight.type == 14 && model->output_weight.repacked) ? 114 : model->output_weight.type;
             next_token = launch_lm_head_argmax_q8_1(
                 model->output_weight.d_ptr,
@@ -1158,6 +1176,12 @@ int32_t giggle_decode_step(
                 st
             );
         } else {
+            launch_rmsnorm_fp16(
+                model->d_act_x,
+                model->d_output_norm,
+                model->d_act_norm,
+                1, hidden, eps, st
+            );
             next_token = launch_lm_head_argmax(
                 model->output_weight.d_ptr,
                 model->output_weight.type,
@@ -1171,6 +1195,12 @@ int32_t giggle_decode_step(
             );
         }
     } else {
+        launch_rmsnorm_fp16(
+            model->d_act_x,
+            model->d_output_norm,
+            model->d_act_norm,
+            1, hidden, eps, st
+        );
         if (!model->d_logits) {
             model->d_logits = (float*)pool_alloc(
                 model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)model->config.vocab_size * sizeof(float)
@@ -1361,20 +1391,22 @@ bool giggle_profile_decode(
 
         for (int l = 0; l < layers; ++l) {
             auto& layer = model->layers[l];
-            // rmsnorm
-            launch_rmsnorm_fp16(model->d_act_x, layer.d_attn_norm, model->d_act_norm, 1, hidden, eps, st);
+            // rmsnorm (+ Q8_1 fused)
+            const bool p_qkv_uses_q8 = is_q8_1_quant_supported(layer.q_weight.type) ||
+                                       is_q8_1_quant_supported(layer.k_weight.type) ||
+                                       is_q8_1_quant_supported(layer.v_weight.type);
+            const bool p_qkv_fp16 = (layer.q_weight.type == 1 || layer.k_weight.type == 1 || layer.v_weight.type == 1);
+            const void* qkv_q8 = nullptr;
+            if (p_qkv_uses_q8 && (hidden % QK8_1 == 0)) {
+                launch_rmsnorm_q8_1(model->d_act_x, layer.d_attn_norm, p_qkv_fp16 ? model->d_act_norm : nullptr, model->d_act_q8_1, hidden, eps, st);
+                qkv_q8 = model->d_act_q8_1;
+            } else {
+                launch_rmsnorm_fp16(model->d_act_x, layer.d_attn_norm, model->d_act_norm, 1, hidden, eps, st);
+            }
             sum_bytes[1] += 3.0 * (double)hidden * sizeof(half);
             op_cat[op_idx] = 1;
             CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
 
-            // q, k, v
-            const void* qkv_q8 = nullptr;
-            if (is_q8_1_quant_supported(layer.q_weight.type) ||
-                is_q8_1_quant_supported(layer.k_weight.type) ||
-                is_q8_1_quant_supported(layer.v_weight.type)) {
-                launch_quantize_q8_1(model->d_act_norm, model->d_act_q8_1, hidden, st);
-                qkv_q8 = model->d_act_q8_1;
-            }
             dispatch_gemv(layer.q_weight, model->d_act_norm, qkv_q8, layer.d_q_bias, nullptr, model->d_act_q, st);
             sum_bytes[2] += (double)layer.q_weight.bytes + (double)(layer.q_weight.K + layer.q_weight.M) * sizeof(half);
             op_cat[op_idx] = 2;
@@ -1413,19 +1445,21 @@ bool giggle_profile_decode(
             op_cat[op_idx] = 7;
             CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
 
-            // pre-ffn rmsnorm
-            launch_rmsnorm_fp16(model->d_act_x, layer.d_ffn_norm, model->d_act_norm, 1, hidden, eps, st);
+            // pre-ffn rmsnorm (+ Q8_1 fused)
+            const bool p_ffn_uses_q8 = is_q8_1_quant_supported(layer.gate_weight.type) ||
+                                       is_q8_1_quant_supported(layer.up_weight.type);
+            const bool p_ffn_fp16 = (layer.gate_weight.type == 1 || layer.up_weight.type == 1);
+            const void* ffn_q8 = nullptr;
+            if (p_ffn_uses_q8 && (hidden % QK8_1 == 0)) {
+                launch_rmsnorm_q8_1(model->d_act_x, layer.d_ffn_norm, p_ffn_fp16 ? model->d_act_norm : nullptr, model->d_act_q8_1, hidden, eps, st);
+                ffn_q8 = model->d_act_q8_1;
+            } else {
+                launch_rmsnorm_fp16(model->d_act_x, layer.d_ffn_norm, model->d_act_norm, 1, hidden, eps, st);
+            }
             sum_bytes[1] += 3.0 * (double)hidden * sizeof(half);
             op_cat[op_idx] = 1;
             CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
 
-            // gate, up
-            const void* ffn_q8 = nullptr;
-            if (is_q8_1_quant_supported(layer.gate_weight.type) ||
-                is_q8_1_quant_supported(layer.up_weight.type)) {
-                launch_quantize_q8_1(model->d_act_norm, model->d_act_q8_1, hidden, st);
-                ffn_q8 = model->d_act_q8_1;
-            }
             dispatch_gemv(layer.gate_weight, model->d_act_norm, ffn_q8, nullptr, nullptr, model->d_act_gate, st);
             sum_bytes[8] += (double)layer.gate_weight.bytes + (double)(layer.gate_weight.K + layer.gate_weight.M) * sizeof(half);
             op_cat[op_idx] = 8;
@@ -1468,18 +1502,19 @@ bool giggle_profile_decode(
             }
         }
 
-        // final norm
-        launch_rmsnorm_fp16(model->d_act_x, model->d_output_norm, model->d_act_norm, 1, hidden, eps, st);
-        sum_bytes[1] += 3.0 * (double)hidden * sizeof(half);
-        op_cat[op_idx] = 1;
-        CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
-
-        // lm_head + argmax
-        if (is_q8_1_quant_supported(model->output_weight.type)) {
-            launch_quantize_q8_1(model->d_act_norm, model->d_act_q8_1, hidden, st);
+        // final norm + lm_head + argmax
+        if (is_q8_1_quant_supported(model->output_weight.type) && (hidden % QK8_1 == 0)) {
+            launch_rmsnorm_q8_1(model->d_act_x, model->d_output_norm, nullptr, model->d_act_q8_1, hidden, eps, st);
+            sum_bytes[1] += 3.0 * (double)hidden * sizeof(half);
+            op_cat[op_idx] = 1;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
             int32_t lm_wtype = (model->output_weight.type == 14 && model->output_weight.repacked) ? 114 : model->output_weight.type;
             cur_tok = launch_lm_head_argmax_q8_1(model->output_weight.d_ptr, lm_wtype, model->d_act_q8_1, model->output_weight.M, model->output_weight.K, model->d_partial_vals, model->d_partial_ids, model->d_sample_out, st);
         } else {
+            launch_rmsnorm_fp16(model->d_act_x, model->d_output_norm, model->d_act_norm, 1, hidden, eps, st);
+            sum_bytes[1] += 3.0 * (double)hidden * sizeof(half);
+            op_cat[op_idx] = 1;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
             cur_tok = launch_lm_head_argmax(model->output_weight.d_ptr, model->output_weight.type, model->d_act_norm, model->output_weight.M, model->output_weight.K, model->d_partial_vals, model->d_partial_ids, model->d_sample_out, st);
         }
         sum_bytes[12] += (double)model->output_weight.bytes + (double)model->output_weight.K * sizeof(half);
