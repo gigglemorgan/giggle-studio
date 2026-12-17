@@ -53,24 +53,23 @@ __device__ __forceinline__ float dot_row_q5_0(
     const giggle_block_q5_0* row_blocks = (const giggle_block_q5_0*)row_ptr;
     float acc = 0.0f;
     for (int b = 0; b < num_blocks; b += 2) {
-        int b_idx = b + (lane / 16);
-        int j = lane % 16;
-        float prod = 0.0f;
+        int b_idx = b + (lane >> 4);
+        int j = lane & 15;
         if (b_idx < num_blocks) {
             float d = __half2float(row_blocks[b_idx].d);
             uint32_t qh;
             memcpy(&qh, row_blocks[b_idx].qh, sizeof(uint32_t));
             uint8_t xh_0 = ((qh >> (j + 0)) << 4) & 0x10;
             uint8_t xh_1 = ((qh >> (j + 12))) & 0x10;
-            int32_t x0 = ((row_blocks[b_idx].qs[j] & 0x0F) | xh_0) - 16;
-            int32_t x1 = ((row_blocks[b_idx].qs[j] >> 4) | xh_1) - 16;
+            uint8_t q_byte = row_blocks[b_idx].qs[j];
+            int32_t x0 = ((q_byte & 0x0F) | xh_0) - 16;
+            int32_t x1 = ((q_byte >> 4) | xh_1) - 16;
             float x0_val = __half2float(x[b_idx * 32 + j]);
             float x1_val = __half2float(x[b_idx * 32 + j + 16]);
-            prod = d * ((float)x0 * x0_val + (float)x1 * x1_val);
+            acc += d * ((float)x0 * x0_val + (float)x1 * x1_val);
         }
-        acc += warp_reduce_sum(prod);
     }
-    return acc;
+    return warp_reduce_sum(acc);
 }
 
 __device__ __forceinline__ float dot_row_q8_0(
@@ -82,16 +81,21 @@ __device__ __forceinline__ float dot_row_q8_0(
     int num_blocks = K / 32;
     const giggle_block_q8_0* row_blocks = (const giggle_block_q8_0*)row_ptr;
     float acc = 0.0f;
-    for (int b = 0; b < num_blocks; ++b) {
-        float d = __half2float(row_blocks[b].d);
-        float q = (float)row_blocks[b].qs[lane];
-        float x_val = __half2float(x[b * 32 + lane]);
-        float prod = warp_reduce_sum(q * x_val);
-        if (lane == 0) {
-            acc += d * prod;
+    for (int b = 0; b < num_blocks; b += 2) {
+        int b_idx = b + (lane >> 4);
+        int j = lane & 15;
+        if (b_idx < num_blocks) {
+            const giggle_block_q8_0& blk = row_blocks[b_idx];
+            float d = __half2float(blk.d);
+            uint16_t q2 = *reinterpret_cast<const uint16_t*>(blk.qs + 2 * j);
+            int8_t q0 = (int8_t)(q2 & 0xFF);
+            int8_t q1 = (int8_t)(q2 >> 8);
+            half2 xv = *reinterpret_cast<const half2*>(x + b_idx * 32 + 2 * j);
+            acc += d * ((float)q0 * __half2float(__low2half(xv))
+                      + (float)q1 * __half2float(__high2half(xv)));
         }
     }
-    return acc;
+    return warp_reduce_sum(acc);
 }
 
 __device__ __forceinline__ float dot_row_q4_k(

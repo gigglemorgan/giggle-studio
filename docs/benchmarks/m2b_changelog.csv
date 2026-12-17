@@ -2,3 +2,4 @@ step,change_description,status,0.5b_tg256,0.5b_cv_pct,0.5b_vs_llamacpp_pct,3b_tg
 0,baseline_m2h (before M2b optimizations),kept,319.37,1.83,45.28,97.97,0.67,38.98,49.23,0.50,39.36,"From m2a_f_4k_speed_default.csv (n_ctx=4096, f16/f16 KV, host_embd=True); D2D peak=592.39 GB/s"
 1,q4_k_vectorized_u32_single_reduce_multirow,kept,317.51,1.32,44.42,147.58,1.14,57.61,75.65,0.63,61.10,"11/11 kernel+portability tests pass; +50.6% on 3B, +53.7% on 8B (m2b_step1_q4k_vec.csv)"
 2,q6_k_single_reduce_multirow,kept,324.89,1.99,45.04,158.67,1.13,62.80,80.69,0.99,64.49,"11/11 tests pass; removed inner warp_reduce + added multirow for small M (m2b_step2_q6k_single_reduce.csv)"
+3,q5_0_q8_0_vec_single_reduce_multirow,kept,428.76,2.25,59.73,159.28,1.07,62.58,81.42,0.77,64.74,"11/11 tests pass; +32.0% on 0.5B from Q5_0/Q8_0 single-reduce + u16/half2 + multirow (m2b_step3_q5_q8_vec.csv)"
