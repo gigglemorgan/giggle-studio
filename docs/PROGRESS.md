@@ -1,8 +1,8 @@
 # Giggle Studio - Project Progress & Verification Log
 
-**NEXT STEP: E - M2b decode speed (D2D peak bandwidth microbenchmark, per-kernel GB/s table across 0.5B/3B/8B, iterative Q4_K/Q6_K GEMV + fusion optimization)**
-**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Steps A, B, C, and D (M2h) completed; starting Step E (M2b decode speed).
-**Autonomous Mode:** Turbo Mode (Unattended 7h session).
+**NEXT STEP: Item 1 (RECOVERY) — Verify HEAD (bee1bec, M2b step 7b WIP) build & engine tests, record step 7a 8B result and step 7b result**
+**Current Status:** Session 2 started (`data/logs/session_start`). Executing `docs/QUEUE.md` (Items 1–7).
+**Autonomous Mode:** Turbo Mode (Unattended 6h30m session).
 
 ---
 
