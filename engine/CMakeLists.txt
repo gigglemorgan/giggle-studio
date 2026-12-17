@@ -41,6 +41,7 @@ add_library(giggle_engine SHARED
     kernels/gemv_q8_0.cu
     kernels/gemv_q4_k.cu
     kernels/gemv_q6_k.cu
+    kernels/quantize_q8_1.cu
     kernels/attention.cu
     kernels/sampling.cu
     kernels/lm_head_argmax.cu

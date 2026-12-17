@@ -129,6 +129,61 @@ def test_quantized_gemv_kernels_against_ggml() -> None:
     assert tested > 0
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not CAN_TEST, reason="libgiggle_engine.so, CUDA, or test model not available")
+def test_q4_k_q8_1_dp4a_against_ggml() -> None:
+    lib = ctypes.CDLL(str(LIB_PATH))
+    cudart = ctypes.CDLL("libcudart.so")
+    lib.launch_quantize_q8_1.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
+    lib.launch_gemv_q4_k_q8_1.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+    ]
+
+    def cuda_malloc(n: int) -> ctypes.c_void_p:
+        p = ctypes.c_void_p()
+        assert cudart.cudaMalloc(ctypes.byref(p), ctypes.c_size_t(n)) == 0
+        return p
+
+    reader = gguf.GGUFReader(str(MODEL_PATH))
+    rng = np.random.default_rng(1234)
+    tested = 0
+    for t in reader.tensors:
+        if int(t.tensor_type) != 12 or "ffn_down" not in t.name:
+            continue
+        k_dim, m_dim = int(t.shape[0]), int(t.shape[1])
+        deq = gguf.quants.dequantize(t.data, t.tensor_type)
+        x = rng.normal(0.0, 1.0, size=(k_dim,)).astype(np.float16)
+        ref_y = deq.dot(x.astype(np.float32)).astype(np.float32)
+
+        raw = np.ascontiguousarray(t.data)
+        q8_bytes = (k_dim // 32) * 40
+        d_w = cuda_malloc(raw.nbytes)
+        d_x = cuda_malloc(x.nbytes)
+        d_q8 = cuda_malloc(q8_bytes)
+        y_gpu = np.zeros(m_dim, dtype=np.float16)
+        d_y = cuda_malloc(y_gpu.nbytes)
+        try:
+            assert cudart.cudaMemcpy(d_w, raw.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(raw.nbytes), 1) == 0
+            assert cudart.cudaMemcpy(d_x, x.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(x.nbytes), 1) == 0
+            lib.launch_quantize_q8_1(d_x, d_q8, k_dim, None)
+            lib.launch_gemv_q4_k_q8_1(d_w, d_q8, None, None, d_y, m_dim, k_dim, None)
+            assert cudart.cudaDeviceSynchronize() == 0
+            assert cudart.cudaMemcpy(y_gpu.ctypes.data_as(ctypes.c_void_p), d_y, ctypes.c_size_t(y_gpu.nbytes), 2) == 0
+        finally:
+            cudart.cudaFree(d_w)
+            cudart.cudaFree(d_x)
+            cudart.cudaFree(d_q8)
+            cudart.cudaFree(d_y)
+
+        y_f32 = y_gpu.astype(np.float32)
+        cos = float(np.dot(y_f32, ref_y) / ((np.linalg.norm(y_f32) + 1e-12) * (np.linalg.norm(ref_y) + 1e-12)))
+        assert cos > 0.999, f"{t.name} dp4a cosine sim too low: {cos}"
+        tested += 1
+        break
+    assert tested > 0
+
+
 if __name__ == "__main__":
     test_quantized_gemv_kernels_against_ggml()
     print("All quantized GEMV kernel checks passed.")

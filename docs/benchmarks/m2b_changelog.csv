@@ -3,3 +3,4 @@ step,change_description,status,0.5b_tg256,0.5b_cv_pct,0.5b_vs_llamacpp_pct,3b_tg
 1,q4_k_vectorized_u32_single_reduce_multirow,kept,317.51,1.32,44.42,147.58,1.14,57.61,75.65,0.63,61.10,"11/11 kernel+portability tests pass; +50.6% on 3B, +53.7% on 8B (m2b_step1_q4k_vec.csv)"
 2,q6_k_single_reduce_multirow,kept,324.89,1.99,45.04,158.67,1.13,62.80,80.69,0.99,64.49,"11/11 tests pass; removed inner warp_reduce + added multirow for small M (m2b_step2_q6k_single_reduce.csv)"
 3,q5_0_q8_0_vec_single_reduce_multirow,kept,428.76,2.25,59.73,159.28,1.07,62.58,81.42,0.77,64.74,"11/11 tests pass; +32.0% on 0.5B from Q5_0/Q8_0 single-reduce + u16/half2 + multirow (m2b_step3_q5_q8_vec.csv)"
+4,q4_k_q8_1_dp4a_activations,kept,428.16,2.19,58.66,165.67,1.25,63.82,84.71,0.79,67.25,"15/15 tests pass; Q8_1 quantize + __dp4a on Q4_K (+4.0% on 3B and 8B, m2b_step4_q4k_q8_1_dp4a.csv)"
