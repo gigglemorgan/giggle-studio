@@ -109,3 +109,13 @@ This document records the foundational architectural, security, and licensing de
   - Use online softmax over fixed 16-token pages in `decode_attention_paged_kernel` (`O(1)` ~1.1 KB shared memory, independent of `n_ctx` up to `32768+` and compatible with Turing 48 KB shared memory).
   - For quantized `q8_0`/`q4_0` K or V (`head_dim` power of 2 $\le 256$), apply an in-place Rademacher sign flip + Fast Walsh-Hadamard Transform (`fwht_rademacher_shared`) in shared memory inside `rope_paged_kernel` on write (and on `Q` for K; inverse `inv_fwht_rademacher_shared` on `out` for V). Because $(Q D H)(K D H)^T = Q K^T$, K requires zero inverse rotation during attention.
   - Record derived concept (Hadamard KV rotation from `llama.cpp` `attn_rot_k/v`) here; all CUDA implementation is written from scratch.
+
+---
+
+## ADR-010: Static Liveness Scratch Arena, Weight-Slab Coalescing & Fused LM-Head Argmax (M2a.d / M2a.e)
+- **Status:** Accepted
+- **Context:**
+  - Before M2a.d/e, `giggle-engine` allocated `d_logits` (`~0.58–0.50 MiB`), separate non-aliased attention/MLP scratch buffers, and ~324 individual weight tensors via separate `cudaMalloc` calls. Separate `cudaMalloc` calls triggered `2 MiB` CUDA driver page-alignment fragmentation (`+308 MiB` unattributed process VRAM overhead on Qwen2.5-3B).
+- **Decision:**
+  - **M2a.d:** Alias all non-overlapping activation buffers (Q/K/V/attn_out, SwiGLU gate/up, host-embd row staging, and two-stage argmax partial buffers) into a single `d_work_arena`, reducing steady scratch to `0.03–0.07 MiB` (`0.05–0.10 MiB` with `32K` page tables). Keep `prefill_chunk_size = 256` default in `giggle_config_t` and implement two-stage fused LM-head + greedy argmax (`fused_lm_head_argmax_stage1_kernel` / `stage2_kernel`) so normal decode allocates zero `d_logits` buffer (`d_logits` is lazily allocated only when `out_logits != nullptr`).
+  - **M2a.e:** Pre-reserve one contiguous slab per pool tag via `giggle_reserve_weight_arena` (`weights_embd`, `weights_layer`, `weights_output`), reducing total device allocations at load to `3` (`host_embd=True`) or `4` (`host_embd=False`). Keep `CUDA_MODULE_LOADING=LAZY` and zero cuBLAS/cuDNN/ggml linkage.

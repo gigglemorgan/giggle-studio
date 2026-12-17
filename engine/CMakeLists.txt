@@ -27,6 +27,7 @@ add_library(giggle_engine SHARED
     kernels/gemv_q6_k.cu
     kernels/attention.cu
     kernels/sampling.cu
+    kernels/lm_head_argmax.cu
 )
 
 set_target_properties(giggle_engine PROPERTIES

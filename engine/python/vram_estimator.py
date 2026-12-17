@@ -182,20 +182,21 @@ def estimate_vram(
     kv_v_bytes = int(round(kv_v_bytes_per_token * effective_kv_tokens))
     kv_bytes = kv_k_bytes + kv_v_bytes
 
-    # Current scratch buffers in GiggleModel (activations + logits + lazy KV page tables)
+    # Static liveness scratch arena in GiggleModel (non-overlapping work + page tables; no d_logits)
+    def _a256(n: int) -> int:
+        return (n + 255) & ~255
+
     max_pages = (n_ctx + 15) // 16
-    pred_scratch_bytes = (
-        (
-            hidden_size * 2
-            + num_heads * head_dim * 2
-            + num_kv_heads * head_dim * 2
-            + intermediate_size * 3
-        )
-        * 2
-        + vocab_size * 4
-        + 4
-        + max_pages * 16
-    )
+    sz_x = _a256(hidden_size * 2)
+    sz_norm = _a256(hidden_size * 2)
+    sz_q = _a256(num_heads * head_dim * 2)
+    sz_kv = _a256(num_kv_heads * head_dim * 2)
+    sz_attn = sz_q + 2 * sz_kv + sz_q
+    sz_mlp = 2 * _a256(intermediate_size * 2)
+    sz_arg = _a256(256 * 4) + _a256(256 * 4) + _a256(4)
+    sz_work = max(sz_attn, sz_mlp, sz_arg)
+    sz_page_tbl = _a256(max_pages * 8)
+    pred_scratch_bytes = sz_x + sz_norm + sz_work + 2 * sz_page_tbl
 
     # Theoretical scratch floor (non-overlapping decode activations + fused norm/lm_head/sampling)
     floor_scratch_bytes = (

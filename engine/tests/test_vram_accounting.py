@@ -79,11 +79,14 @@ def test_tagged_pool_matches_prediction() -> None:
         assert bd["total_pool_bytes"] == engine.vram_usage_bytes
         assert bd["kv_bytes"] == 0
 
-        # Lazy KV after load must match kv_tokens=0 prediction within 1 MiB
+        # Tagged pool must match estimator prediction to within 1 MiB (actually < 50 KB)
         diff_load = abs(bd["total_pool_bytes"] - pred_load["pool_total_bytes"])
         assert diff_load <= 1024 * 1024, (
             f"Pool={bd['total_pool_bytes']} vs PredLoad={pred_load['pool_total_bytes']}"
         )
+        assert bd["alloc_counts"]["weights_layer"] == 1
+        assert bd["alloc_counts"]["scratch"] == 1
+        assert bd["scratch_bytes"] <= 64 * 1024
 
         # Generate 256 tokens -> lazy KV grows to exactly 256 tokens (4 slabs * 64 tok)
         tok, _ = engine.prefill_sample([100], return_logits=False)
@@ -98,3 +101,31 @@ def test_tagged_pool_matches_prediction() -> None:
         assert bd_rel["kv_bytes"] == 0
     finally:
         engine.close()
+
+
+@pytest.mark.skipif(not MODEL_05B.is_file(), reason="0.5B model not present")
+def test_fused_lm_head_argmax_and_chunked_prefill() -> None:
+    prompt = [151644, 872, 198, 9707, 11, 1246, 525, 498, 30, 151645, 198, 151644, 77091, 198]
+    eng_fused = GiggleEngine(MODEL_05B, precision="native", max_seq_len=128, prefill_chunk_size=4)
+    try:
+        toks_fused = eng_fused.generate(prompt, max_new_tokens=16)
+        # Normal inference never allocates d_logits
+        assert eng_fused.get_vram_breakdown()["scratch_bytes"] <= 64 * 1024
+    finally:
+        eng_fused.close()
+
+    eng_ref = GiggleEngine(MODEL_05B, precision="native", max_seq_len=128, prefill_chunk_size=256)
+    try:
+        eng_ref.reset_kv_cache()
+        t0, l0 = eng_ref.prefill_sample(prompt, return_logits=True)
+        assert l0 is not None
+        assert t0 == int(l0.argmax())
+        toks_ref = [t0]
+        cur = t0
+        for step in range(15):
+            cur, logits = eng_ref.decode_step(cur, len(prompt) + step, return_logits=True)
+            assert logits is not None and cur == int(logits.argmax())
+            toks_ref.append(cur)
+        assert toks_fused == toks_ref
+    finally:
+        eng_ref.close()

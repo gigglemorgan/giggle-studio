@@ -326,6 +326,71 @@ Measured `smi_proc` MiB (`ratio vs llama.cpp default`):
 | **Qwen2.5-3B** | 99.74 (0.71% / 39.42%) | 96.99 (0.91% / 40.24%) | -2.76% | 97.10 (0.41% / 40.50%) | -2.65% |
 | **Llama-3.1-8B** | 49.77 (0.41% / 39.65%) | 48.81 (0.21% / 40.00%) | -1.93% | 49.38 (0.35% / 40.75%) | -0.78% |
 
+---
+
+## 9. Milestones M2a.d / M2a.e / M2a.f: Scratch Minimization, Overhead Coalescing & Full VRAM/Speed Report
+
+### 9.1 M2a.d Scratch Minimization (`engine/src/giggle_engine.cu`, `engine/kernels/lm_head_argmax.cu`)
+- **Single Static Liveness Arena (`d_work_arena`):** Non-overlapping decode buffers (`d_act_q/k/v/attn_out`, SwiGLU `d_act_gate/up`, `d_embd_row_staging`, and `d_partial_vals`/`d_partial_ids`/`d_sample_out`) share one `cudaMalloc` slab sized to $\max(\text{attn}, \text{mlp}, \text{argmax}, \text{row\_staging})$. Combined with `d_act_x`, `d_act_norm`, and page pointer tables (`d_k_pages`/`d_v_pages`), scratch totals **`0.03 MiB`** (`0.5B`), **`0.05 MiB`** (`3B`), and **`0.07 MiB`** (`8B`) at `n_ctx=4096` (`0.05 / 0.08 / 0.10 MiB` at `n_ctx=32768`).
+- **Fused LM-Head + Argmax without Logits Buffer:** `launch_lm_head_argmax` (`fused_lm_head_argmax_stage1_kernel` + `stage2_kernel` using `gemv_dot_row.cuh`) computes greedy argmax directly in two reduction stages without allocating `d_logits` in VRAM (`d_logits` is lazily allocated only if `out_logits != nullptr`).
+- **Chunked Prefill:** `prefill_chunk_size` (default `256`) bounds prefill loop chunks cleanly.
+
+### 9.2 M2a.e CUDA Context, Module Loading & Driver Slab Overhead
+- **Weight-Slab Coalescing (`giggle_reserve_weight_arena`):** Coalesces ~324–330 per-tensor allocations into **1 slab per tag** (`alloc_counts` at load with `host_embd=True`: `weights_layer=1, weights_output=1, kv=0, scratch=1, other=0`), eliminating CUDA driver `2 MiB` page-alignment fragmentation (such as the prior `+308 MiB` overhead on `Qwen2.5-3B`).
+- **Measured `0.5B` Overhead (`CUDA_MODULE_LOADING=LAZY` vs `EAGER`, `host_embd=True`):**
+  - Empty CUDA primary context: `162 MiB` (`nvidia-smi` compute app).
+  - Loaded `0.5B Q4_K_M` (`n_ctx=4096`): `538 MiB` (`pool = 373.6 MiB`, only **`+2.4 MiB`** above `162 + 373.6 = 535.6 MiB`). Identical `538 MiB` in `LAZY` and `EAGER` on single-arch `sm_120`.
+  - Binary & runtime `/proc/<pid>/maps` audit (`ldd engine/build/libgiggle_engine.so`): **zero** `cublas`, `cublasLt`, `cudnn`, `llama`, or `ggml` libraries linked or loaded.
+
+### 9.3 M2a.f Full VRAM & Speed Report (`n_ctx = 4096` and `32768`, `host_embd=True`)
+
+#### `n_ctx = 4096` Default (`f16` KV) VRAM-vs-Tokens Curve (`m2a_f_4k_curve_f16_host.csv`, `smi_proc` MiB)
+| Model (`Q4_K_M`) | Engine | `0` tok (Load) | `256` tok | `1024` tok | `4096` tok | `proc_vs_floor` @ 256 tok |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Qwen2.5-0.5B** | `giggle-engine` | 538 (**60.18%**) | 540 (**59.08%**) | 552 (**60.39%**) | 600 (**65.65%**) | **+0.26%** |
+| **Qwen2.5-0.5B** | `llama.cpp` default | 894 (100%) | 914 (100%) | 914 (100%) | 914 (100%) | — |
+| **Qwen2.5-3B** | `giggle-engine` | 2000 (**81.23%**) | 2014 (**81.14%**) | 2050 (**82.59%**) | 2194 (**88.40%**) | **+0.43%** |
+| **Qwen2.5-3B** | `llama.cpp` default | 2462 (100%) | 2482 (100%) | 2482 (100%) | 2482 (100%) | — |
+| **Llama-3.1-8B** | `giggle-engine` | 4568 (**85.10%**) | 4600 (**85.37%**) | 4696 (**87.16%**) | 5080 (**94.28%**) | **+0.06%** |
+| **Llama-3.1-8B** | `llama.cpp` default | 5368 (100%) | 5388 (100%) | 5388 (100%) | 5388 (100%) | — |
+
+*(Even with `token_embd` on GPU (`host_embd=False`, `m2a_f_4k_256tok_quant.csv`), `256`-tok `smi_proc_peak` is `630 / 2182 / 4882 MiB` = **68.93% / 87.91% / 90.61%** of `llama.cpp` and `proc_vs_floor` = **+0.34% / +0.44% / +0.06%**.)*
+
+#### `n_ctx = 4096` & `32768` Low-VRAM & Default Summary (256 Generated Tokens, `host_embd=True`)
+| `n_ctx` | Config (`K/V`) | Model | `giggle` `smi_proc` | `llama.cpp` `smi_proc` | Ratio vs `llama` (vs Default) | `proc_vs_floor` |
+| :---: | :---: | :--- | :---: | :---: | :---: | :---: |
+| `4096` | `-fa on` `q8_0/q4_0` | **0.5B** | 538 MiB | 658 MiB | **81.76%** (58.86%) | +0.22% |
+| `4096` | `-fa on` `q8_0/q4_0` | **3B** | 2002 MiB | 2164 MiB | **92.51%** (80.66%) | +0.10% |
+| `4096` | `-fa on` `q8_0/q4_0` | **8B** | 4590 MiB | 4872 MiB | **94.21%** (85.19%) | +0.26% |
+| `32768` | Default (`f16/f16`) | **0.5B** | 540 MiB | 1278 MiB | **42.25%** | +0.26% |
+| `32768` | Default (`f16/f16`) | **3B** | 2014 MiB | 3518 MiB | **57.25%** | +0.43% |
+| `32768` | Default (`f16/f16`) | **8B** | 4600 MiB | 9000 MiB | **51.11%** | +0.06% |
+| `32768` | Low-VRAM `q8_0/q4_0` (`-b 128`) | **0.5B** | 538 MiB | 802 MiB | **67.08%** (42.10%) | +0.22% |
+| `32768` | Low-VRAM `q8_0/q4_0` (`-b 128`) | **3B** | 2002 MiB | 2582 MiB | **77.54%** (56.91%) | +0.10% |
+| `32768` | Low-VRAM `q8_0/q4_0` (`-b 128`) | **8B** | 4590 MiB | 6404 MiB | **71.67%** (51.00%) | +0.26% |
+| `32768` | Low-VRAM `q4_0/q4_0` (`-b 128`) | **0.5B** | 538 MiB | 754 MiB | **71.35%** | +0.29% |
+| `32768` | Low-VRAM `q4_0/q4_0` (`-b 128`) | **3B** | 2002 MiB | 2438 MiB | **82.12%** | +0.15% |
+| `32768` | Low-VRAM `q4_0/q4_0` (`-b 128`) | **8B** | 4582 MiB | 5892 MiB | **77.77%** | +0.17% |
+
+- **Goals Check:** **V1(a)** ($\le 90\%$ at load & 256 tok): **PASS** (`60.18%–85.37%`); **V1(b)** ($\le 100\%$ at 4096 tok `f16`): **PASS** (`65.65% / 88.40% / 94.28%`); **V2** ($n_{\text{ctx}}=32768 \le 65\%$ default & $\le 95\%$ low-VRAM): **PASS** (`42.10%–57.25%` default, `67.08%–77.54%` low-VRAM `q8/q4`); **V3** ($\le +3\%$ vs floor): **PASS** (`+0.06% – +0.44%`).
+
+#### Decode Speed Across Settings (`10` runs, `host_embd=True`, `m2a_f_*_speed_*.csv`)
+| `n_ctx` | Setting | Model | `giggle` `tg256` (CV) | `llama` `tg256` | Ratio | `giggle` `e2e_256` | Ratio |
+| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `4096` | Default (`f16/f16`) | **0.5B** | 319.37 tok/s (1.83%) | 705.27 tok/s | **45.28%** | 280.94 tok/s | **40.11%** |
+| `4096` | Default (`f16/f16`) | **3B** | 97.97 tok/s (0.67%) | 251.33 tok/s | **38.98%** | 89.69 tok/s | **35.53%** |
+| `4096` | Default (`f16/f16`) | **8B** | 49.23 tok/s (0.50%) | 125.08 tok/s | **39.36%** | 44.12 tok/s | **35.28%** |
+| `4096` | Low-VRAM (`q8/q4`, `-fa on`, `-b 128`) | **0.5B** | 303.90 tok/s (1.59%) | 645.04 tok/s | **47.11%** | 272.43 tok/s | **42.38%** |
+| `4096` | Low-VRAM (`q8/q4`, `-fa on`, `-b 128`) | **3B** | 97.48 tok/s (0.37%) | 239.37 tok/s | **40.72%** | 86.81 tok/s | **36.34%** |
+| `4096` | Low-VRAM (`q8/q4`, `-fa on`, `-b 128`) | **8B** | 48.57 tok/s (0.57%) | 120.32 tok/s | **40.37%** | 43.62 tok/s | **36.16%** |
+| `32768` | Default (`f16/f16`) | **0.5B** | 313.13 tok/s (1.66%) | 718.40 tok/s | **43.59%** | 284.05 tok/s | **40.11%** |
+| `32768` | Default (`f16/f16`) | **3B** | 98.28 tok/s (0.84%) | 254.03 tok/s | **38.69%** | 89.37 tok/s | **35.40%** |
+| `32768` | Default (`f16/f16`) | **8B** | 49.15 tok/s (0.22%) | 124.43 tok/s | **39.50%** | 44.04 tok/s | **35.35%** |
+| `32768` | Low-VRAM (`q8/q4`, `-fa on`, `-b 128`) | **0.5B** | 301.82 tok/s (1.09%) | 641.68 tok/s | **47.04%** | 276.92 tok/s | **43.45%** |
+| `32768` | Low-VRAM (`q8/q4`, `-fa on`, `-b 128`) | **3B** | 97.63 tok/s (0.47%) | 236.51 tok/s | **41.28%** | 86.39 tok/s | **36.56%** |
+| `32768` | Low-VRAM (`q8/q4`, `-fa on`, `-b 128`) | **8B** | 48.74 tok/s (0.65%) | 120.00 tok/s | **40.62%** | 43.67 tok/s | **36.22%** |
+
+
 
 
 

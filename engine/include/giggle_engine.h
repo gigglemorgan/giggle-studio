@@ -38,6 +38,7 @@ typedef struct {
     float rope_freq_scale;
     int32_t kv_type_k;   // GIGGLE_KV_TYPE_F16 (1), Q8_0 (8), Q4_0 (2); 0 defaults to F16
     int32_t kv_type_v;   // GIGGLE_KV_TYPE_F16 (1), Q8_0 (8), Q4_0 (2); 0 defaults to F16
+    int32_t prefill_chunk_size; // Chunk size for prefill (0 defaults to 256)
 } giggle_config_t;
 
 typedef void* giggle_model_handle_t;
@@ -48,6 +49,16 @@ typedef void* giggle_model_handle_t;
 giggle_model_handle_t giggle_create_model(
     const giggle_config_t* config,
     int32_t max_seq_len
+);
+
+/**
+ * Pre-reserve contiguous weight slabs per tag (coalesces hundreds of small cudaMalloc calls into 1-3 slabs).
+ */
+bool giggle_reserve_weight_arena(
+    giggle_model_handle_t handle,
+    size_t embd_bytes,
+    size_t layer_bytes,
+    size_t output_bytes
 );
 
 /**

@@ -1,7 +1,7 @@
 # Giggle Studio - Project Progress & Verification Log
 
-**NEXT STEP: C - M2a.d scratch minimization, M2a.e CUDA context/module/slab overhead, M2a.f full VRAM & speed report at n_ctx 4096 and 32768**
-**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step B (M2a.c) completed; starting Step C (M2a.d/e/f).
+**NEXT STEP: D - M2h portability foundation (arch traits, runtime dispatch, GIGGLE_CUDA_ARCHS, GIGGLE_FORCE_PATH, giggle-engine selftest, docs/GPU_COMPAT.md, issue template)**
+**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Steps A, B, and C (M2a.d/e/f) completed with V1(a)/V1(b)/V2/V3 all passing; starting Step D (M2h).
 **Autonomous Mode:** Turbo Mode (Unattended 7h session).
 
 ---
@@ -489,6 +489,20 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
   - `f16/f16`: `317.98` (`44.50%`), `99.74` (`39.42%`), `49.77` (`39.65%`).
   - `q8_0/q8_0`: `299.91` (`-5.68%`, `45.15%` vs `llama -fa on`), `96.99` (`-2.76%`, `40.24%`), `48.81` (`-1.93%`, `40.00%`).
   - `q8_0/q4_0`: `306.61` (`-3.58%`, `47.10%` vs `llama -fa on`), `97.10` (`-2.65%`, `40.50%`), `49.38` (`-0.78%`, `40.75%`).
+
+### C. Milestones M2a.d / M2a.e / M2a.f: Scratch Minimization, Driver Overhead Coalescing & Full VRAM/Speed Report
+- **M2a.d Scratch Minimization (`engine/src/giggle_engine.cu`, `engine/include/gemv_dot_row.cuh`, `engine/kernels/lm_head_argmax.cu`, ADR-010):**
+  - Aliased all non-overlapping activation/staging/reduction buffers into one static liveness `d_work_arena`, cutting scratch to `0.03 / 0.05 / 0.07 MiB` at `n_ctx=4096` (`0.05 / 0.08 / 0.10 MiB` at `n_ctx=32768`).
+  - Added two-stage fused LM-head + greedy argmax (`launch_lm_head_argmax`) avoiding any `d_logits` allocation during normal decode (`d_logits` allocated lazily only when `out_logits != nullptr`).
+- **M2a.e Overhead Coalescing (`giggle_reserve_weight_arena`, `CUDA_MODULE_LOADING=LAZY`):**
+  - Coalesced ~330 per-tensor `cudaMalloc` calls into 1 slab per tag (`weights_layer=1, weights_output=1, kv=0, scratch=1` for `host_embd=True`), removing `+308 MiB` CUDA driver fragmentation on 3B.
+  - Verified empty CUDA primary context (`162 MiB`), loaded `0.5B` (`538 MiB`, only `+2.4 MiB` above `162 + 373.6`), `LAZY == EAGER` on `sm_120`, and zero `cublas`/`cudnn`/`llama`/`ggml` in `ldd` and `/proc/<pid>/maps`.
+- **M2a.f Verification (`n_ctx=4096` & `32768`, `host_embd=True`):**
+  - **V1(a) `<=90%` & V1(b) `<=100%` ALL PASS (`m2a_f_4k_curve_f16_host.csv`):** `0.5B` `538 (60.18%) -> 540 (59.08%) -> 600 (65.65%)`; `3B` `2000 (81.23%) -> 2014 (81.14%) -> 2194 (88.40%)`; `8B` `4568 (85.10%) -> 4600 (85.37%) -> 5080 (94.28%)`.
+  - **V2 (`n_ctx=32768` `<=65%` default / `<=95%` low-VRAM) ALL PASS (`m2a_f_32k_*.csv`):** `0.5B` `538–540` (`42.10%` default / `67.08%` low-VRAM `q8/q4`), `3B` `2002–2014` (`56.91%` / `77.54%`), `8B` `4590–4600` (`51.00%` / `71.67%`).
+  - **V3 `<=+3%` vs floor ALL PASS:** `proc_vs_floor` = `+0.06% – +0.44%` across all runs.
+  - **Decode Speed (`tg256`, 10 runs, CV `0.22%–1.83%`):** `4K default` `319.37 (45.28%) / 97.97 (38.98%) / 49.23 (39.36%)`; `4K low-VRAM q8/q4` `303.90 (47.11%) / 97.48 (40.72%) / 48.57 (40.37%)`; `32K default` `313.13 (43.59%) / 98.28 (38.69%) / 49.15 (39.50%)`; `32K low-VRAM q8/q4` `301.82 (47.04%) / 97.63 (41.28%) / 48.74 (40.62%)`.
+- **Step C (M2a.d/e/f) COMPLETE.**
 
 
 

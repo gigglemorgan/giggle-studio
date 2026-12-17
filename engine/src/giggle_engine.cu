@@ -31,6 +31,7 @@ void launch_gemv_q6_k_f32(const void* W_blocks, const half* x, float* y, int M, 
 void launch_decode_attention(const half* q, const half* k_cache, const half* v_cache, half* out, int cur_seq_len, int num_q_heads, int num_kv_heads, int head_dim, int max_ctx, cudaStream_t stream);
 void launch_decode_attention_paged(const half* q, void* const* k_pages, void* const* v_pages, half* out, int layer_idx, int cur_seq_len, int num_q_heads, int num_kv_heads, int head_dim, int kv_type_k, int kv_type_v, cudaStream_t stream);
 int launch_greedy_sample(const float* d_logits, int* d_out_token, int vocab_size, cudaStream_t stream);
+int launch_lm_head_argmax(const void* W, int32_t w_type, const half* x, int M, int K, float* d_partial_vals, int32_t* d_partial_ids, int32_t* d_out_token, cudaStream_t stream);
 void launch_embed_row_dequant(const void* W_embd, int32_t tensor_type, int32_t token_id, half* out, int hidden_size, cudaStream_t stream);
 }
 
@@ -79,7 +80,10 @@ struct GiggleModel {
     size_t kv_k_page_bytes = 0;
     size_t kv_v_page_bytes = 0;
 
-    // Activations
+    // Activations (static liveness arena: non-overlapping buffers share d_work_arena)
+    uint8_t* d_scratch_arena = nullptr;
+    uint8_t* d_work_arena = nullptr;
+    size_t work_arena_bytes = 0;
     half* d_act_x = nullptr;
     half* d_act_norm = nullptr;
     half* d_act_q = nullptr;
@@ -88,9 +92,18 @@ struct GiggleModel {
     half* d_act_attn_out = nullptr;
     half* d_act_gate = nullptr;
     half* d_act_up = nullptr;
-    half* d_act_mlp_out = nullptr;
-    float* d_logits = nullptr;
+    float* d_partial_vals = nullptr;
+    int32_t* d_partial_ids = nullptr;
     int* d_sample_out = nullptr;
+    float* d_logits = nullptr; // Lazily allocated only if out_logits != nullptr
+
+    // Coalesced weight arenas per tag (1 cudaMalloc per tag instead of ~330)
+    struct TagArena {
+        uint8_t* base = nullptr;
+        size_t cap = 0;
+        size_t off = 0;
+    };
+    TagArena weight_arenas[GIGGLE_VRAM_TAG_COUNT];
 
     // Weights
     TensorWeight token_embd;
@@ -112,6 +125,10 @@ struct GiggleModel {
     uint64_t pre_model_cuda_used_bytes = 0;
 };
 
+static inline size_t align_up_256(size_t n) {
+    return (n + 255) & ~(size_t)255;
+}
+
 static void* pool_alloc(GiggleModel* model, giggle_vram_tag_t tag, size_t bytes) {
     if (!model || bytes == 0) return nullptr;
     void* ptr = nullptr;
@@ -128,6 +145,21 @@ static void* pool_alloc(GiggleModel* model, giggle_vram_tag_t tag, size_t bytes)
         model->peak_vram = model->total_vram;
     }
     return ptr;
+}
+
+static void* arena_alloc_weight(GiggleModel* model, giggle_vram_tag_t tag, size_t bytes) {
+    if (!model || bytes == 0) return nullptr;
+    int idx = (int)tag;
+    if (idx >= 0 && idx < GIGGLE_VRAM_TAG_COUNT) {
+        auto& a = model->weight_arenas[idx];
+        size_t aligned = align_up_256(bytes);
+        if (a.base && a.off + aligned <= a.cap) {
+            void* ptr = a.base + a.off;
+            a.off += aligned;
+            return ptr;
+        }
+    }
+    return pool_alloc(model, tag, bytes);
 }
 
 static void pool_free_all(GiggleModel* model) {
@@ -306,7 +338,7 @@ giggle_model_handle_t giggle_create_model(
     if (model->config.kv_type_k == 0) model->config.kv_type_k = GIGGLE_KV_TYPE_F16;
     if (model->config.kv_type_v == 0) model->config.kv_type_v = GIGGLE_KV_TYPE_F16;
 
-    // 1. Lazy paged KV setup (0 KV slabs allocated at load; page table only)
+    // 1. Lazy paged KV setup + 2. Static liveness scratch arena (single cudaMalloc)
     model->kv_k_page_bytes = (size_t)layers * num_kv_heads * GIGGLE_KV_BLOCK_TOKENS *
         kv_vec_bytes_host(model->config.kv_type_k, head_dim);
     model->kv_v_page_bytes = (size_t)layers * num_kv_heads * GIGGLE_KV_BLOCK_TOKENS *
@@ -316,33 +348,82 @@ giggle_model_handle_t giggle_create_model(
     model->kv_used_tokens = 0;
     model->h_k_pages.assign((size_t)model->kv_max_pages, nullptr);
     model->h_v_pages.assign((size_t)model->kv_max_pages, nullptr);
-    model->d_k_pages = (void**)pool_alloc(
-        model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)model->kv_max_pages * sizeof(void*)
-    );
-    model->d_v_pages = (void**)pool_alloc(
-        model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)model->kv_max_pages * sizeof(void*)
-    );
-    CUDA_CHECK(cudaMemsetAsync(model->d_k_pages, 0, (size_t)model->kv_max_pages * sizeof(void*), model->stream));
-    CUDA_CHECK(cudaMemsetAsync(model->d_v_pages, 0, (size_t)model->kv_max_pages * sizeof(void*), model->stream));
 
-    // 2. Allocate Activation / Scratch Buffers (reused across all layers)
-    model->d_act_x = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)hidden * sizeof(half));
-    model->d_act_norm = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)hidden * sizeof(half));
-    model->d_act_q = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)num_q_heads * head_dim * sizeof(half));
-    model->d_act_k = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)num_kv_heads * head_dim * sizeof(half));
-    model->d_act_v = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)num_kv_heads * head_dim * sizeof(half));
-    model->d_act_attn_out = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)num_q_heads * head_dim * sizeof(half));
-    model->d_act_gate = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)inter * sizeof(half));
-    model->d_act_up = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)inter * sizeof(half));
-    model->d_act_mlp_out = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)inter * sizeof(half));
-    model->d_logits = (float*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)model->config.vocab_size * sizeof(float));
-    model->d_sample_out = (int*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, sizeof(int));
+    size_t sz_x = align_up_256((size_t)hidden * sizeof(half));
+    size_t sz_norm = align_up_256((size_t)hidden * sizeof(half));
+    size_t sz_q = align_up_256((size_t)num_q_heads * head_dim * sizeof(half));
+    size_t sz_kv = align_up_256((size_t)num_kv_heads * head_dim * sizeof(half));
+    size_t sz_attn = sz_q + 2 * sz_kv + sz_q; // q, k, v, attn_out
+    size_t sz_mlp = 2 * align_up_256((size_t)inter * sizeof(half)); // gate (in-place mlp_out), up
+    size_t sz_pvals = align_up_256(256 * sizeof(float));
+    size_t sz_pids = align_up_256(256 * sizeof(int32_t));
+    size_t sz_sout = align_up_256(sizeof(int32_t));
+    size_t sz_arg = sz_pvals + sz_pids + sz_sout;
+    size_t sz_work = sz_attn > sz_mlp ? sz_attn : sz_mlp;
+    if (sz_arg > sz_work) sz_work = sz_arg;
+    size_t sz_page_tbl = align_up_256((size_t)model->kv_max_pages * sizeof(void*));
+    size_t total_scratch = sz_x + sz_norm + sz_work + 2 * sz_page_tbl;
+
+    model->d_scratch_arena = (uint8_t*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, total_scratch);
+    CUDA_CHECK(cudaMemsetAsync(model->d_scratch_arena, 0, total_scratch, model->stream));
+
+    uint8_t* ptr = model->d_scratch_arena;
+    model->d_act_x = (half*)ptr; ptr += sz_x;
+    model->d_act_norm = (half*)ptr; ptr += sz_norm;
+    model->d_work_arena = ptr;
+    model->work_arena_bytes = sz_work;
+
+    // Attention phase aliases
+    model->d_act_q = (half*)(model->d_work_arena);
+    model->d_act_k = (half*)(model->d_work_arena + sz_q);
+    model->d_act_v = (half*)(model->d_work_arena + sz_q + sz_kv);
+    model->d_act_attn_out = (half*)(model->d_work_arena + sz_q + 2 * sz_kv);
+
+    // MLP phase aliases (non-overlapping with attention & sampling)
+    size_t sz_inter = align_up_256((size_t)inter * sizeof(half));
+    model->d_act_gate = (half*)(model->d_work_arena);
+    model->d_act_up = (half*)(model->d_work_arena + sz_inter);
+
+    // Sampling phase aliases (non-overlapping with attention & MLP)
+    model->d_partial_vals = (float*)(model->d_work_arena);
+    model->d_partial_ids = (int32_t*)(model->d_work_arena + sz_pvals);
+    model->d_sample_out = (int*)(model->d_work_arena + sz_pvals + sz_pids);
+
+    ptr += sz_work;
+    model->d_k_pages = (void**)ptr; ptr += sz_page_tbl;
+    model->d_v_pages = (void**)ptr;
+    model->d_logits = nullptr;
 
     // 3. Initialize layers
     model->layers.resize(layers);
 
     CUDA_CHECK(cudaStreamSynchronize(model->stream));
     return (giggle_model_handle_t)model;
+}
+
+bool giggle_reserve_weight_arena(
+    giggle_model_handle_t handle,
+    size_t embd_bytes,
+    size_t layer_bytes,
+    size_t output_bytes
+) {
+    if (!handle) return false;
+    auto* model = (GiggleModel*)handle;
+    struct { giggle_vram_tag_t tag; size_t sz; } reqs[3] = {
+        {GIGGLE_VRAM_TAG_WEIGHTS_EMBD, embd_bytes},
+        {GIGGLE_VRAM_TAG_WEIGHTS_LAYER, layer_bytes},
+        {GIGGLE_VRAM_TAG_WEIGHTS_OUTPUT, output_bytes},
+    };
+    for (const auto& r : reqs) {
+        if (r.sz == 0) continue;
+        int idx = (int)r.tag;
+        if (!model->weight_arenas[idx].base) {
+            model->weight_arenas[idx].base = (uint8_t*)pool_alloc(model, r.tag, r.sz);
+            model->weight_arenas[idx].cap = r.sz;
+            model->weight_arenas[idx].off = 0;
+        }
+    }
+    return true;
 }
 
 static void* upload_tensor_to_device(
@@ -364,10 +445,10 @@ static void* upload_tensor_to_device(
         for (size_t i = 0; i < num_elements; ++i) {
             temp[i] = __float2half(src[i]);
         }
-        d_ptr = pool_alloc(model, tag, f16_bytes);
+        d_ptr = arena_alloc_weight(model, tag, f16_bytes);
         CUDA_CHECK(cudaMemcpyAsync(d_ptr, temp.data(), f16_bytes, cudaMemcpyHostToDevice, model->stream));
     } else {
-        d_ptr = pool_alloc(model, tag, data_bytes);
+        d_ptr = arena_alloc_weight(model, tag, data_bytes);
         CUDA_CHECK(cudaMemcpyAsync(d_ptr, host_data, data_bytes, cudaMemcpyHostToDevice, model->stream));
     }
     return d_ptr;
@@ -571,7 +652,11 @@ bool giggle_set_host_tensor(
         model->h_embd_row_staging = nullptr;
     }
     CUDA_CHECK(cudaMallocHost(&model->h_embd_row_staging, row_bytes));
-    model->d_embd_row_staging = pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, row_bytes);
+    if (row_bytes <= model->work_arena_bytes && model->d_work_arena) {
+        model->d_embd_row_staging = model->d_work_arena;
+    } else {
+        model->d_embd_row_staging = pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, row_bytes);
+    }
 
     model->token_embd_on_host = true;
     model->h_token_embd = (const uint8_t*)host_data;
@@ -708,10 +793,16 @@ int32_t giggle_prefill_sample(
     float* out_logits
 ) {
     if (!handle || !tokens || n_tokens <= 0) return -1;
+    auto* model = (GiggleModel*)handle;
+    int32_t chunk = model->config.prefill_chunk_size > 0 ? model->config.prefill_chunk_size : 256;
 
     int32_t next_tok = 0;
-    for (int t = 0; t < n_tokens; ++t) {
-        next_tok = giggle_decode_step(handle, tokens[t], t, (t == n_tokens - 1) ? out_logits : nullptr);
+    for (int32_t c0 = 0; c0 < n_tokens; c0 += chunk) {
+        int32_t c1 = c0 + chunk;
+        if (c1 > n_tokens) c1 = n_tokens;
+        for (int32_t t = c0; t < c1; ++t) {
+            next_tok = giggle_decode_step(handle, tokens[t], t, (t == n_tokens - 1) ? out_logits : nullptr);
+        }
     }
     return next_tok;
 }
@@ -855,17 +946,17 @@ int32_t giggle_decode_step(
         dispatch_gemv(layer.gate_weight, model->d_act_norm, nullptr, nullptr, model->d_act_gate, st);
         dispatch_gemv(layer.up_weight, model->d_act_norm, nullptr, nullptr, model->d_act_up, st);
 
-        // 2h. SwiGLU activation
+        // 2h. SwiGLU activation (in-place into d_act_gate)
         launch_swiglu(
             model->d_act_gate,
             model->d_act_up,
-            model->d_act_mlp_out,
+            model->d_act_gate,
             inter,
             st
         );
 
         // 2i. Down projection + Residual addition: d_act_x += mlp_out @ W_down
-        dispatch_gemv(layer.down_weight, model->d_act_mlp_out, nullptr, model->d_act_x, model->d_act_x, st);
+        dispatch_gemv(layer.down_weight, model->d_act_gate, nullptr, model->d_act_x, model->d_act_x, st);
     }
 
     // 3. Final Output Norm
@@ -876,24 +967,39 @@ int32_t giggle_decode_step(
         1, hidden, eps, st
     );
 
-    // 4. LM Head projection to FP32 logits
-    dispatch_gemv_f32(
-        model->output_weight,
-        model->d_act_norm,
-        model->d_logits,
-        st
-    );
-
-    // 5. Greedy sampling on GPU
-    int next_token = launch_greedy_sample(
-        model->d_logits,
-        model->d_sample_out,
-        model->config.vocab_size,
-        st
-    );
-
-    // 6. Copy logits if requested
-    if (out_logits) {
+    // 4. LM Head + Greedy Sampling
+    int next_token = 0;
+    if (!out_logits) {
+        // Fused LM head + block argmax: zero vocab_size logits allocation, only 4B token id leaves GPU
+        next_token = launch_lm_head_argmax(
+            model->output_weight.d_ptr,
+            model->output_weight.type,
+            model->d_act_norm,
+            model->output_weight.M,
+            model->output_weight.K,
+            model->d_partial_vals,
+            model->d_partial_ids,
+            model->d_sample_out,
+            st
+        );
+    } else {
+        if (!model->d_logits) {
+            model->d_logits = (float*)pool_alloc(
+                model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)model->config.vocab_size * sizeof(float)
+            );
+        }
+        dispatch_gemv_f32(
+            model->output_weight,
+            model->d_act_norm,
+            model->d_logits,
+            st
+        );
+        next_token = launch_greedy_sample(
+            model->d_logits,
+            model->d_sample_out,
+            model->config.vocab_size,
+            st
+        );
         CUDA_CHECK(cudaMemcpyAsync(
             out_logits,
             model->d_logits,

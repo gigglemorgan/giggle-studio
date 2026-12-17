@@ -9,6 +9,7 @@ import ctypes
 import logging
 import math
 import mmap
+import os
 from ctypes import (
     POINTER,
     Structure,
@@ -42,6 +43,9 @@ KV_TYPE_MAP: dict[str, int] = {
 }
 
 SUPPORTED_ARCHITECTURES = frozenset({"qwen2", "llama"})
+
+# Ensure CUDA lazy module loading before initializing CUDA runtime / primary context
+os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
 
 # Locate libgiggle_engine.so
 LIB_PATHS = [
@@ -86,6 +90,7 @@ class GiggleConfig(Structure):
         ("rope_freq_scale", c_float),
         ("kv_type_k", c_int32),
         ("kv_type_v", c_int32),
+        ("prefill_chunk_size", c_int32),
     ]
 
     def to_dict(self) -> dict[str, Any]:
@@ -107,6 +112,7 @@ class GiggleConfig(Structure):
             "rope_freq_scale": self.rope_freq_scale,
             "kv_type_k": self.kv_type_k,
             "kv_type_v": self.kv_type_v,
+            "prefill_chunk_size": self.prefill_chunk_size,
         }
 
 
@@ -168,6 +174,9 @@ class GiggleVramBreakdown(Structure):
 if _lib is not None:
     _lib.giggle_create_model.argtypes = [POINTER(GiggleConfig), c_int32]
     _lib.giggle_create_model.restype = c_void_p
+
+    _lib.giggle_reserve_weight_arena.argtypes = [c_void_p, c_size_t, c_size_t, c_size_t]
+    _lib.giggle_reserve_weight_arena.restype = c_bool
 
     _lib.giggle_set_tensor.argtypes = [
         c_void_p,
@@ -320,6 +329,7 @@ class GiggleEngine:
         host_embd: bool = False,
         kv_k: str = "f16",
         kv_v: str = "f16",
+        prefill_chunk_size: int = 256,
     ) -> None:
         self._lib = _require_lib()
         self._handle: Any = None
@@ -400,6 +410,7 @@ class GiggleEngine:
         cfg.rope_freq_scale = 1.0
         cfg.kv_type_k = KV_TYPE_MAP[self.kv_k]
         cfg.kv_type_v = KV_TYPE_MAP[self.kv_v]
+        cfg.prefill_chunk_size = int(prefill_chunk_size)
 
         self._handle = self._lib.giggle_create_model(ctypes.byref(cfg), max_seq_len)
         if not self._handle:
@@ -454,9 +465,52 @@ class GiggleEngine:
         head_dim: int,
         rope_base: float,
     ) -> None:
-        """Upload model tensors to the GPU pool one by one without holding host copies."""
+        """Upload model tensors to coalesced GPU arenas without holding host copies."""
         has_rope_freqs = False
         mm = getattr(getattr(reader, "data", None), "base", None)
+
+        def _align256(n: int) -> int:
+            return (n + 255) & ~255
+
+        embd_arena = 0
+        layer_arena = 0
+        output_arena = 0
+        for t in reader.tensors:
+            name = t.name
+            if name.startswith("blk."):
+                parts = name.split(".")
+                if len(parts) > 1 and parts[1].isdigit() and int(parts[1]) >= num_layers:
+                    continue
+            t_type = int(t.tensor_type)
+            n_elem = int(t.n_elements)
+            if self.precision == "f16" and name != "rope_freqs.weight":
+                dev_b = n_elem * 2
+            elif t_type in (0, 1):
+                dev_b = n_elem * (4 if name == "rope_freqs.weight" else 2)
+            elif t_type in (6, 8, 12, 14):
+                dev_b = int(t.n_bytes)
+            else:
+                dev_b = n_elem * 2
+
+            if name == "token_embd.weight":
+                if not (self.host_embd and t_type in (0, 1, 6, 8, 12, 14)):
+                    embd_arena += _align256(dev_b)
+            elif name in ("output_norm.weight", "rope_freqs.weight", "output.weight"):
+                output_arena += _align256(dev_b)
+            elif name.startswith("blk."):
+                layer_arena += _align256(dev_b)
+
+        if not has_rope_freqs and not any(t.name == "rope_freqs.weight" for t in reader.tensors):
+            scaling_type = str(_get_field(reader, f"{arch}.rope.scaling.type", "")).lower()
+            if scaling_type == "llama3":
+                output_arena += _align256((head_dim // 2) * 4)
+
+        self._lib.giggle_reserve_weight_arena(
+            self._handle,
+            c_size_t(embd_arena),
+            c_size_t(layer_arena),
+            c_size_t(output_arena),
+        )
 
         for idx, t in enumerate(reader.tensors):
             name = t.name
