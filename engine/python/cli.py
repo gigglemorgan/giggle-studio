@@ -20,17 +20,20 @@ def _format_vram_report(est: dict[str, Any]) -> str:
     pred = est["predicted"]
     flr = est["floor"]
     dlt = est["delta_vs_floor"]
+    formula = est["formula"]
+    by_type = est["weights_by_type_floor"]
 
     lines = [
         f"Model: {est['model_name']} ({cfg['architecture']}, "
         f"{cfg['num_hidden_layers']}L, H={cfg['hidden_size']}, "
-        f"KV_H={cfg['num_key_value_heads']}, V={cfg['vocab_size']})",
+        f"KV_H={cfg['num_key_value_heads']}, d_head={cfg['head_dim']}, V={cfg['vocab_size']})",
         f"Weights: token_embd={cfg['embd_gguf_type']}, output={cfg['output_gguf_type']} "
         f"(tied={cfg['tied_embeddings']}) | Context: n_ctx={cfg['n_ctx']}, "
-        f"kv_k={cfg['kv_k']}, kv_v={cfg['kv_v']}, embd_mode={cfg['embd_mode']}",
-        "-" * 74,
+        f"kv_tokens={cfg['kv_tokens']}, kv_k={cfg['kv_k']}, kv_v={cfg['kv_v']}, "
+        f"embd_mode={cfg['embd_mode']}",
+        "-" * 78,
         f"{'Component':<24} {'Predicted (MiB)':>16} {'Floor (MiB)':>16} {'Delta (MiB)':>14}",
-        "-" * 74,
+        "-" * 78,
     ]
 
     rows = [
@@ -48,15 +51,28 @@ def _format_vram_report(est: dict[str, Any]) -> str:
 
     lines.extend(
         [
-            "-" * 74,
+            "-" * 78,
             f"{'POOL TOTAL (no ctx)':<24} {_mib(pred['pool_total_bytes']):>16.2f} "
             f"{_mib(flr['pool_total_bytes']):>16.2f} "
-            f"{_mib(pred['pool_total_bytes'] - flr['pool_total_bytes']):>+14.2f}",
+            f"{_mib(dlt['pool_bytes']):>+13.2f} ({dlt['pool_pct']:+.2f}%)",
             f"{'PROCESS TOTAL (+ctx)':<24} {_mib(pred['process_total_bytes']):>16.2f} "
             f"{_mib(flr['process_total_bytes']):>16.2f} "
-            f"{_mib(dlt['bytes']):>+13.2f} ({dlt['pct']:+.1f}%)",
+            f"{_mib(dlt['bytes']):>+13.2f} ({dlt['pct']:+.2f}%)",
+            "-" * 78,
+            "Floor Formula:",
+            f"  Pool_Floor    = {formula['pool_floor']}",
+            f"  Process_Floor = {formula['process_floor']}",
+            f"  KV / token    = {formula['kv_per_token_formula']} "
+            f"x {cfg['kv_tokens']} tok = {_mib(flr['kv_bytes']):.2f} MiB",
+            f"  Scratch floor = {formula['scratch_floor_formula']}",
+            f"  CUDA context  = {formula['cuda_context_formula']}",
+            "Floor Weights by Tensor Type:",
         ]
     )
+    for t_name, info in sorted(by_type.items()):
+        lines.append(
+            f"  {t_name:<18} {info['tensors']:>4d} tensors   {_mib(info['bytes']):>9.2f} MiB"
+        )
     return "\n".join(lines)
 
 

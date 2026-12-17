@@ -25,7 +25,12 @@
     "scratch_mb": 0.61,
     "other_mb": 0.0,
     "floor_process_mb": 672.86,
-    "vs_floor_pct": 38.22
+    "vs_floor_pct": 38.22,
+    "floor_pool_mb": 510.86,
+    "pool_vs_floor_pct": 33.47,
+    "proc_vs_floor_pct": 38.22,
+    "vs_llamacpp_proc_pct": 101.75,
+    "vs_llamacpp_cuda_pct": 103.51
   },
   {
     "timestamp": "2026-12-09 16:23:44",
@@ -53,7 +58,12 @@
     "scratch_mb": null,
     "other_mb": null,
     "floor_process_mb": null,
-    "vs_floor_pct": null
+    "vs_floor_pct": null,
+    "floor_pool_mb": null,
+    "pool_vs_floor_pct": null,
+    "proc_vs_floor_pct": null,
+    "vs_llamacpp_proc_pct": 100.0,
+    "vs_llamacpp_cuda_pct": 100.0
   },
   {
     "timestamp": "2026-12-09 16:24:11",
@@ -81,7 +91,12 @@
     "scratch_mb": 0.66,
     "other_mb": 0.0,
     "floor_process_mb": 2307.34,
-    "vs_floor_pct": 31.84
+    "vs_floor_pct": 31.84,
+    "floor_pool_mb": 2145.34,
+    "pool_vs_floor_pct": 19.91,
+    "proc_vs_floor_pct": 31.84,
+    "vs_llamacpp_proc_pct": 122.56,
+    "vs_llamacpp_cuda_pct": 125.54
   },
   {
     "timestamp": "2026-12-09 16:24:15",
@@ -109,7 +124,12 @@
     "scratch_mb": null,
     "other_mb": null,
     "floor_process_mb": null,
-    "vs_floor_pct": null
+    "vs_floor_pct": null,
+    "floor_pool_mb": null,
+    "pool_vs_floor_pct": null,
+    "proc_vs_floor_pct": null,
+    "vs_llamacpp_proc_pct": 100.0,
+    "vs_llamacpp_cuda_pct": 100.0
   },
   {
     "timestamp": "2026-12-09 16:24:52",
@@ -137,7 +157,12 @@
     "scratch_mb": 0.61,
     "other_mb": 0.0,
     "floor_process_mb": 5358.89,
-    "vs_floor_pct": 17.23
+    "vs_floor_pct": 17.23,
+    "floor_pool_mb": 5196.89,
+    "pool_vs_floor_pct": 13.87,
+    "proc_vs_floor_pct": 17.23,
+    "vs_llamacpp_proc_pct": 116.55,
+    "vs_llamacpp_cuda_pct": 117.06
   },
   {
     "timestamp": "2026-12-09 16:24:59",
@@ -165,6 +190,11 @@
     "scratch_mb": null,
     "other_mb": null,
     "floor_process_mb": null,
-    "vs_floor_pct": null
+    "vs_floor_pct": null,
+    "floor_pool_mb": null,
+    "pool_vs_floor_pct": null,
+    "proc_vs_floor_pct": null,
+    "vs_llamacpp_proc_pct": 100.0,
+    "vs_llamacpp_cuda_pct": 100.0
   }
 ]

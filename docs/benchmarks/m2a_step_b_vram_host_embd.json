@@ -25,7 +25,12 @@
     "scratch_mb": 0.62,
     "other_mb": 0.0,
     "floor_process_mb": 583.6,
-    "vs_floor_pct": 14.8
+    "vs_floor_pct": 14.8,
+    "floor_pool_mb": 421.6,
+    "pool_vs_floor_pct": 0.14,
+    "proc_vs_floor_pct": 14.8,
+    "vs_llamacpp_proc_pct": 73.3,
+    "vs_llamacpp_cuda_pct": 68.17
   },
   {
     "timestamp": "2026-12-09 16:45:55",
@@ -53,7 +58,12 @@
     "scratch_mb": 0.66,
     "other_mb": 0.0,
     "floor_process_mb": 2140.42,
-    "vs_floor_pct": 14.37
+    "vs_floor_pct": 14.37,
+    "floor_pool_mb": 1978.42,
+    "pool_vs_floor_pct": 0.03,
+    "proc_vs_floor_pct": 14.37,
+    "vs_llamacpp_proc_pct": 98.63,
+    "vs_llamacpp_cuda_pct": 97.87
   },
   {
     "timestamp": "2026-12-09 16:46:25",
@@ -81,6 +91,11 @@
     "scratch_mb": 0.61,
     "other_mb": 0.0,
     "floor_process_mb": 5077.08,
-    "vs_floor_pct": 4.0
+    "vs_floor_pct": 4.0,
+    "floor_pool_mb": 4915.08,
+    "pool_vs_floor_pct": 0.01,
+    "proc_vs_floor_pct": 4.0,
+    "vs_llamacpp_proc_pct": 97.96,
+    "vs_llamacpp_cuda_pct": 98.15
   }
 ]

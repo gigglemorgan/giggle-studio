@@ -65,6 +65,7 @@ def estimate_vram(
     kv_v: str = "f16",
     *,
     embd_mode: str = "quantized",
+    kv_tokens: int | None = None,
     cuda_context_bytes: int = DEFAULT_CUDA_CONTEXT_BYTES,
 ) -> dict[str, Any]:
     """Predict VRAM breakdown and theoretical floor from GGUF headers.
@@ -74,7 +75,8 @@ def estimate_vram(
         n_ctx: Context capacity in tokens.
         kv_k: Key cache element type ('f16', 'q8_0', 'q4_0').
         kv_v: Value cache element type ('f16', 'q8_0', 'q4_0').
-        embd_mode: 'f16_dequant' (current M1b), 'quantized' (M2a.b), or 'host_pinned'.
+        embd_mode: 'f16_dequant' (M1b), 'quantized' (M2a.b), or 'host_pinned'.
+        kv_tokens: Active tokens allocated in KV (defaults to n_ctx).
         cuda_context_bytes: Measured empty worker CUDA context overhead in bytes.
     """
     path = Path(model_path)
@@ -84,6 +86,10 @@ def estimate_vram(
         raise ValueError("n_ctx must be positive")
     if embd_mode not in {"f16_dequant", "quantized", "host_pinned"}:
         raise ValueError(f"Unsupported embd_mode: {embd_mode}")
+
+    effective_kv_tokens = n_ctx if kv_tokens is None else kv_tokens
+    if effective_kv_tokens < 0 or effective_kv_tokens > n_ctx:
+        raise ValueError("kv_tokens must be between 0 and n_ctx")
 
     k_bpe = _kv_bpe(kv_k)
     v_bpe = _kv_bpe(kv_v)
@@ -105,10 +111,17 @@ def estimate_vram(
     has_output_weight = False
     weights_layer_bytes = 0
     weights_output_bytes = 0
+    weights_by_type_floor: dict[str, dict[str, int]] = {}
+
+    def _add_type_stat(type_name: str, n_bytes: int) -> None:
+        entry = weights_by_type_floor.setdefault(type_name, {"tensors": 0, "bytes": 0})
+        entry["tensors"] += 1
+        entry["bytes"] += int(n_bytes)
 
     for t in reader.tensors:
         name = t.name
         t_type = int(t.tensor_type)
+        t_type_name = t.tensor_type.name
         n_bytes = int(t.n_bytes)
         n_elem = _num_elements(t.shape)
 
@@ -116,20 +129,32 @@ def estimate_vram(
             vocab_size = int(t.shape[1] if len(t.shape) > 1 else t.shape[0])
             embd_gguf_bytes = n_bytes
             embd_f16_bytes = n_elem * 2
-            embd_type_name = t.tensor_type.name
+            embd_type_name = t_type_name
         elif name == "output.weight":
             has_output_weight = True
-            output_type_name = t.tensor_type.name
-            weights_output_bytes += n_bytes if t_type in _NATIVE_QUANT_TYPES else n_elem * 2
+            output_type_name = t_type_name
+            stored = n_bytes if t_type in _NATIVE_QUANT_TYPES else n_elem * 2
+            weights_output_bytes += stored
+            _add_type_stat(t_type_name if t_type in _NATIVE_QUANT_TYPES else "F16(dequant)", stored)
         elif name == "output_norm.weight":
-            weights_output_bytes += n_elem * 2 if t_type == 0 else n_bytes
+            stored = n_elem * 2 if t_type == 0 else n_bytes
+            weights_output_bytes += stored
+            _add_type_stat("F16(from F32)" if t_type == 0 else t_type_name, stored)
         elif name == "rope_freqs.weight":
-            weights_output_bytes += n_elem * 4
+            stored = n_elem * 4
+            weights_output_bytes += stored
+            _add_type_stat("F32", stored)
         elif name.startswith("blk."):
             if name.endswith(("_norm.weight", ".bias")):
-                weights_layer_bytes += n_elem * 2 if t_type == 0 else n_bytes
+                stored = n_elem * 2 if t_type == 0 else n_bytes
+                weights_layer_bytes += stored
+                _add_type_stat("F16(from F32)" if t_type == 0 else t_type_name, stored)
             else:
-                weights_layer_bytes += n_bytes if t_type in _NATIVE_QUANT_TYPES else n_elem * 2
+                stored = n_bytes if t_type in _NATIVE_QUANT_TYPES else n_elem * 2
+                weights_layer_bytes += stored
+                _add_type_stat(
+                    t_type_name if t_type in _NATIVE_QUANT_TYPES else "F16(dequant)", stored
+                )
 
     if vocab_size == 0:
         vocab_size = int(_get_field(reader, "tokenizer.ggml.tokens_count", 151936))
@@ -146,11 +171,15 @@ def estimate_vram(
         pred_embd_bytes = 0
 
     floor_embd_bytes = 0 if effective_embd_mode == "host_pinned" else embd_gguf_bytes
+    if floor_embd_bytes > 0:
+        _add_type_stat(f"{embd_type_name}(embd)", floor_embd_bytes)
 
-    # KV Cache at capacity n_ctx
-    kv_elems_per_side = num_layers * n_ctx * num_kv_heads * head_dim
-    kv_k_bytes = int(round(kv_elems_per_side * k_bpe))
-    kv_v_bytes = int(round(kv_elems_per_side * v_bpe))
+    # KV Cache: exact per-token bytes * active tokens
+    kv_k_bytes_per_token = num_layers * num_kv_heads * head_dim * k_bpe
+    kv_v_bytes_per_token = num_layers * num_kv_heads * head_dim * v_bpe
+    kv_bytes_per_token = kv_k_bytes_per_token + kv_v_bytes_per_token
+    kv_k_bytes = int(round(kv_k_bytes_per_token * effective_kv_tokens))
+    kv_v_bytes = int(round(kv_v_bytes_per_token * effective_kv_tokens))
     kv_bytes = kv_k_bytes + kv_v_bytes
 
     # Current scratch buffers in GiggleModel
@@ -183,6 +212,9 @@ def estimate_vram(
     pred_process_total = pred_pool_total + cuda_context_bytes
     floor_process_total = floor_pool_total + cuda_context_bytes
 
+    pool_delta_bytes = pred_pool_total - floor_pool_total
+    pool_delta_pct = (pool_delta_bytes / floor_pool_total * 100.0) if floor_pool_total > 0 else 0.0
+
     delta_bytes = pred_process_total - floor_process_total
     delta_pct = (delta_bytes / floor_process_total * 100.0) if floor_process_total > 0 else 0.0
 
@@ -203,14 +235,26 @@ def estimate_vram(
             "embd_gguf_type": embd_type_name,
             "output_gguf_type": output_type_name,
             "n_ctx": n_ctx,
+            "kv_tokens": effective_kv_tokens,
             "kv_k": kv_k.lower(),
             "kv_v": kv_v.lower(),
+            "kv_k_bytes_per_token": kv_k_bytes_per_token,
+            "kv_v_bytes_per_token": kv_v_bytes_per_token,
+            "kv_bytes_per_token": kv_bytes_per_token,
             "embd_mode": effective_embd_mode,
+        },
+        "weights_by_type_floor": weights_by_type_floor,
+        "formula": {
+            "pool_floor": "W_embd + sum_t W_layer(t) + W_output + (L * n_kv * d_head * (BPE_K + BPE_V) * kv_tokens) + S_floor",
+            "process_floor": "Pool_Floor + CUDA_Context",
+            "kv_per_token_formula": f"{num_layers} * {num_kv_heads} * {head_dim} * ({k_bpe} + {v_bpe}) = {kv_bytes_per_token:.2f} B/tok",
+            "scratch_floor_formula": f"(2*{hidden_size} + 2*{num_heads * head_dim} + 2*{num_kv_heads * head_dim} + 2*{intermediate_size})*2 + 4096 = {floor_scratch_bytes} B",
+            "cuda_context_formula": f"empty worker primary context = {cuda_context_bytes} B ({cuda_context_bytes / (1024 * 1024):.1f} MiB)",
         },
         "predicted": {
             "weights_embd_bytes": pred_embd_bytes,
             "weights_layer_bytes": weights_layer_bytes,
-            "weights_output_bytes": weights_output_bytes,
+            "weights_output_bytes": pred_weights_total - pred_embd_bytes - weights_layer_bytes,
             "weights_total_bytes": pred_weights_total,
             "kv_k_bytes": kv_k_bytes,
             "kv_v_bytes": kv_v_bytes,
@@ -236,6 +280,8 @@ def estimate_vram(
             "process_total_bytes": floor_process_total,
         },
         "delta_vs_floor": {
+            "pool_bytes": pool_delta_bytes,
+            "pool_pct": round(pool_delta_pct, 2),
             "bytes": delta_bytes,
             "pct": round(delta_pct, 2),
             "embd_dequant_overhead_bytes": pred_embd_bytes - floor_embd_bytes,

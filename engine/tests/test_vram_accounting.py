@@ -35,6 +35,11 @@ def test_vram_estimator_cli_json(capsys: pytest.CaptureFixture[str]) -> None:
     assert payload["config"]["n_ctx"] == 4096
     assert payload["config"]["kv_k"] == "q8_0"
     assert payload["config"]["kv_v"] == "q4_0"
+    assert "formula" in payload
+    assert "pool_floor" in payload["formula"]
+    assert "weights_by_type_floor" in payload
+    assert payload["config"]["kv_bytes_per_token"] > 0
+    assert "pool_pct" in payload["delta_vs_floor"]
     assert (
         payload["predicted"]["kv_bytes"]
         < estimate_vram(MODEL_05B, n_ctx=4096)["predicted"]["kv_bytes"]

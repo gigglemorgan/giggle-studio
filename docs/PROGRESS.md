@@ -1,7 +1,7 @@
 # Giggle Studio - Project Progress & Verification Log
 
-**NEXT STEP: A.2 - Document exact floor model formula in docs/ENGINE.md and info --vram, recompute and regenerate M2a.a/b VRAM CSV/JSON**
-**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step A.1 completed; moving to Step A.2.
+**NEXT STEP: A.3 - Streamed parity (>=2048 tok, greedy 256 & 1000) for 3B/8B quantized embd + all 3 models host_embd=True, tied output projection explanation/proof, tg256 10-run host_embd comparison on 0.5B/3B**
+**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step A.2 completed; moving to Step A.3.
 **Autonomous Mode:** Turbo Mode (Unattended 7h session).
 
 ---
@@ -442,6 +442,17 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
   - `3B`: `CPU_Mapped = 166.92 MiB` (`token_embd.weight` `Q4_K`), `CUDA0 model = 1834.83 MiB`, `CUDA0 KV = 144.00 MiB`, `CUDA0 compute = 316.77 MiB`.
   - `8B`: `CPU_Mapped = 281.81 MiB` (`token_embd.weight` `Q4_K`), `CUDA0 model = 4403.49 MiB`, `CUDA0 KV = 512.00 MiB`, `CUDA0 compute = 286.52 MiB`.
 - **GGUF Tied vs Untied Audit:** All three matrix GGUFs (`0.5B`, `3B`, `8B`) actually store a separate `output.weight` tensor (`Q8_0` 137.94 MiB / `Q6_K` 243.43 MiB / `Q6_K` 410.98 MiB).
+
+### A.2 Floor Model Formula & Recomputed M2a.a/b VRAM Tables
+- **Exact Floor Formula (`engine/python/vram_estimator.py`, `engine/python/cli.py`, `docs/ENGINE.md` Section 7.2):**
+  - `Floor_Pool(tokens) = W_embd + sum_t W_layer(t) + W_output + (L * n_kv * d_head * (BPE_K + BPE_V) * kv_tokens) + S_floor`
+  - `Floor_Process(tokens) = Floor_Pool(tokens) + CUDA_Context` (`162.0 MiB`)
+  - `giggle-engine info --vram` now prints the formula, per-token KV bytes, scratch floor, CUDA context, and floor weights per tensor type (`test_vram_accounting.py`: 2/2 passed).
+- **Regenerated CSV/JSONs (`m2a_step_a_vram_accounting.{csv,json}`, `m2a_step_b_vram_quant_embd.{csv,json}`, `m2a_step_b_vram_host_embd.{csv,json}`):**
+  - `M2a.a` (`f16_dequant`): `0.5B` pool `681.84` vs `floor_pool 510.86` (`+33.47%`), `smi_proc 930.0` vs `floor_proc 672.86` (`+38.22%`, `101.75%` of `llama.cpp`); `3B` pool `+19.91%`, `smi_proc 3042.0` vs `2307.34` (`+31.84%`, `122.56%`); `8B` pool `+13.87%`, `smi_proc 6282.0` vs `5358.89` (`+17.23%`, `116.55%`).
+  - `M2a.b` (`quantized` GPU embd): `pool_vs_floor` = `+0.11%` / `+0.03%` / `+0.01%`; `proc_vs_floor` = `+12.95%` / `+13.38%` / `+3.79%`; `vs_llama` = `83.15%` / `105.40%` / `103.19%`.
+  - `M2a.b` (`host_embd=True`): `pool_vs_floor` = `+0.14%` / `+0.03%` / `+0.01%`; `proc_vs_floor` = `+14.80%` / `+14.37%` / `+4.00%`; `vs_llama` = `73.30%` / `98.63%` / `97.96%`.
+
 
 
 

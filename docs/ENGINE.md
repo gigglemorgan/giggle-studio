@@ -199,4 +199,39 @@ Inspection of `data/third_party/llama.cpp/src/llama-model.cpp` (`commit 9b2d800`
 
 This explains why `giggle-engine` with `host_embd=True` achieves near-parity (`73%` / `99%` / `98%` of `llama.cpp` `smi_proc_peak` at `n_ctx=4096` with preallocated f16 KV), whereas keeping `token_embd.weight` on GPU (`83%` / `105%` / `103%`) uses `89–282 MiB` more weight VRAM than `llama.cpp` default. Note also that all three matrix GGUFs (`0.5B`, `3B`, `8B`) actually store a separate `output.weight` tensor in the GGUF file (they are **untied** in the GGUF files despite HF `0.5B`/`3B` using tied weights during training).
 
+### 7.2 Theoretical VRAM Floor Model & Definitions (`info --vram`)
+The floor model (`engine/python/vram_estimator.py`, exposed via `giggle-engine info --vram`) defines two explicit, non-overlapping baselines:
+
+$$\text{Floor}_{\text{pool}}(T_{\text{kv}}) = W_{\text{embd}} + \sum_{t} W_{\text{layer}}(t) + W_{\text{output}} + \underbrace{L \cdot n_{\text{kv}} \cdot d_{\text{head}} \cdot (\text{BPE}_K + \text{BPE}_V)}_{\text{KV bytes/token}} \cdot T_{\text{kv}} + S_{\text{floor}}$$
+
+$$\text{Floor}_{\text{process}}(T_{\text{kv}}) = \text{Floor}_{\text{pool}}(T_{\text{kv}}) + C_{\text{cuda\_ctx}}$$
+
+where:
+- **$W_{\text{embd}}$:** Raw GGUF bytes of `token_embd.weight` (`0` when `host_embd=True` on untied models).
+- **$\sum_t W_{\text{layer}}(t)$:** Sum over every tensor type $t$ across all $L$ transformer blocks (native quant types `F16/Q5_0/Q8_0/Q4_K/Q6_K` stored in native GGUF bytes; `F32` norms/biases stored as `F16`).
+- **$W_{\text{output}}$:** `output.weight` (native GGUF bytes, or `0` if tied) + `output_norm.weight` (`F16`) + `rope_freqs.weight` (`F32`).
+- **KV cache ($T_{\text{kv}}$ tokens):** $\text{BPE} \in \{2.0\ (\text{f16}),\ \frac{34}{32}\ (\text{q8\_0}),\ \frac{18}{32}\ (\text{q4\_0})\}$ bytes/element, multiplied by $L \cdot n_{\text{kv}} \cdot d_{\text{head}} \cdot T_{\text{kv}}$.
+- **Scratch floor ($S_{\text{floor}}$):** Non-overlapping single-token decode activations `(2*H + 2*n_q*d_head + 2*n_kv*d_head + 2*I)*2 + 4096` bytes (`0.03–0.13 MiB`, assuming fused norm/lm_head/sampling without full `vocab * 4` logits materialization).
+- **CUDA context ($C_{\text{cuda\_ctx}}$):** Measured empty primary CUDA context baseline (`162.0 MiB` on RTX 5070 Driver `620.85.02` / CUDA `13.5`).
+
+Two distinct percentages are always reported without mixing scopes:
+- `pool_vs_floor_pct = (engine_internal_pool_mb / floor_pool_mb - 1) * 100`
+- `proc_vs_floor_pct = (smi_proc_peak_mb / floor_process_mb - 1) * 100`
+
+*(In the initial M2a.a report, `pool=681.84 MiB` was printed next to `floor_process=672.86 MiB` and `+38.22%`, where `+38.22%` was actually `smi_proc_peak=930 MiB` vs `floor_process=672.86 MiB`, whereas `pool` vs `floor_pool=510.86 MiB` is `+33.47%`.)*
+
+| Stage & Mode (`n_ctx=4096`, `f16` KV) | Model | Pool (MiB) | Floor Pool (MiB) | Pool vs Floor | `smi_proc` Peak (MiB) | Floor Process (MiB) | Proc vs Floor | `llama.cpp` `smi_proc` (MiB) | Ratio (`giggle / llama`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **M2a.a** (`f16_dequant` embd) | `Qwen2.5-0.5B` | 681.84 | 510.86 | +33.47% | 930.0 | 672.86 | +38.22% | 914.0 | **101.75%** |
+| **M2a.a** (`f16_dequant` embd) | `Qwen2.5-3B` | 2572.52 | 2145.34 | +19.91% | 3042.0 | 2307.34 | +31.84% | 2482.0 | **122.56%** |
+| **M2a.a** (`f16_dequant` embd) | `Llama-3.1-8B` | 5917.59 | 5196.89 | +13.87% | 6282.0 | 5358.89 | +17.23% | 5390.0 | **116.55%** |
+| **M2a.b** (`quantized` GPU embd) | `Qwen2.5-0.5B` | 511.44 | 510.86 | +0.11% | 760.0 | 672.86 | +12.95% | 914.0 | **83.15%** |
+| **M2a.b** (`quantized` GPU embd) | `Qwen2.5-3B` | 2145.94 | 2145.34 | +0.03% | 2616.0 | 2307.34 | +13.38% | 2482.0 | **105.40%** |
+| **M2a.b** (`quantized` GPU embd) | `Llama-3.1-8B` | 5197.40 | 5196.89 | +0.01% | 5562.0 | 5358.89 | +3.79% | 5390.0 | **103.19%** |
+| **M2a.b** (`host_embd=True`) | `Qwen2.5-0.5B` | 422.19 | 421.60 | +0.14% | 670.0 | 583.60 | +14.80% | 914.0 | **73.30%** |
+| **M2a.b** (`host_embd=True`) | `Qwen2.5-3B` | 1979.02 | 1978.42 | +0.03% | 2448.0 | 2140.42 | +14.37% | 2482.0 | **98.63%** |
+| **M2a.b** (`host_embd=True`) | `Llama-3.1-8B` | 4915.59 | 4915.08 | +0.01% | 5280.0 | 5077.08 | +4.00% | 5390.0 | **97.96%** |
+
+
+
 

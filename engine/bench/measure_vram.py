@@ -59,8 +59,13 @@ class VRAMResult:
     kv_mb: float | None = None
     scratch_mb: float | None = None
     other_mb: float | None = None
+    floor_pool_mb: float | None = None
+    pool_vs_floor_pct: float | None = None
     floor_process_mb: float | None = None
+    proc_vs_floor_pct: float | None = None
     vs_floor_pct: float | None = None
+    vs_llamacpp_proc_pct: float | None = None
+    vs_llamacpp_cuda_pct: float | None = None
 
 
 def query_nvidia_smi_used_mb() -> float:
@@ -139,13 +144,19 @@ def _measure_giggle_worker(
     after_unload_free, _ = cuda_mem_get_info()
     smi_unload = query_nvidia_smi_used_mb()
 
+    floor_pool_bytes = est["floor"]["pool_total_bytes"]
+    pool_vs_floor_pct = (
+        round((float(bd["total_pool_bytes"]) / floor_pool_bytes - 1.0) * 100.0, 2)
+        if floor_pool_bytes > 0
+        else 0.0
+    )
     floor_proc_bytes = est["floor"]["process_total_bytes"]
     actual_proc_bytes = (
         int(smi_proc_peak * 1024 * 1024)
         if smi_proc_peak > 0
         else int(bd["total_pool_bytes"] + int(smi_ctx_mb * 1024 * 1024))
     )
-    vs_floor_pct = (
+    proc_vs_floor_pct = (
         round((actual_proc_bytes / floor_proc_bytes - 1.0) * 100.0, 2)
         if floor_proc_bytes > 0
         else 0.0
@@ -167,8 +178,11 @@ def _measure_giggle_worker(
         "kv_bytes": bd["kv_bytes"],
         "scratch_bytes": bd["scratch_bytes"],
         "other_bytes": bd["other_bytes"],
+        "floor_pool_bytes": floor_pool_bytes,
+        "pool_vs_floor_pct": pool_vs_floor_pct,
         "floor_process_bytes": floor_proc_bytes,
-        "vs_floor_pct": vs_floor_pct,
+        "proc_vs_floor_pct": proc_vs_floor_pct,
+        "vs_floor_pct": proc_vs_floor_pct,
         "smi_baseline_mb": smi_base,
         "smi_after_load_mb": smi_load,
         "smi_peak_mb": smi_peak,
@@ -225,7 +239,10 @@ def measure_giggle_subprocess(
         kv_mb=_mib(int(data["kv_bytes"])),
         scratch_mb=_mib(int(data["scratch_bytes"])),
         other_mb=_mib(int(data["other_bytes"])),
+        floor_pool_mb=_mib(int(data["floor_pool_bytes"])),
+        pool_vs_floor_pct=float(data["pool_vs_floor_pct"]),
         floor_process_mb=_mib(int(data["floor_process_bytes"])),
+        proc_vs_floor_pct=float(data["proc_vs_floor_pct"]),
         vs_floor_pct=float(data["vs_floor_pct"]),
     )
 
@@ -351,10 +368,21 @@ def main() -> None:
             l_res = measure_llamacpp_subprocess(
                 model_path, args.n_ctx, args.prompt_len, args.gen_len, flash_attn=args.flash_attn
             )
+            l_res.vs_llamacpp_proc_pct = 100.0
+            l_res.vs_llamacpp_cuda_pct = 100.0
+            if l_res.smi_proc_peak_mb > 0:
+                g_res.vs_llamacpp_proc_pct = round(
+                    g_res.smi_proc_peak_mb / l_res.smi_proc_peak_mb * 100.0, 2
+                )
+            if l_res.cuda_peak_delta_mb > 0:
+                g_res.vs_llamacpp_cuda_pct = round(
+                    g_res.cuda_peak_delta_mb / l_res.cuda_peak_delta_mb * 100.0, 2
+                )
             results.append(l_res)
             print(
                 f"  llama.cpp     : cuda_peak_delta={l_res.cuda_peak_delta_mb:7.1f} MiB, "
-                f"smi_peak={l_res.smi_peak_mb:.0f} MiB (+{l_res.smi_peak_delta_mb:.0f} MiB)"
+                f"smi_proc_peak={l_res.smi_proc_peak_mb:.0f} MiB | "
+                f"ratio(smi_proc={g_res.vs_llamacpp_proc_pct}%, cuda={g_res.vs_llamacpp_cuda_pct}%)"
             )
             time.sleep(1.0)
 
