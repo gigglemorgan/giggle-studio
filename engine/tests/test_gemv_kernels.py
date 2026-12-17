@@ -171,7 +171,7 @@ def test_q4_k_q8_1_dp4a_against_ggml() -> None:
         ref_y = deq.dot(x.astype(np.float32)).astype(np.float32)
 
         raw = np.ascontiguousarray(t.data)
-        q8_bytes = (k_dim // 32) * 40
+        q8_bytes = (k_dim // 32) * 48
         d_w = cuda_malloc(raw.nbytes)
         d_x = cuda_malloc(x.nbytes)
         d_q8 = cuda_malloc(q8_bytes)

@@ -241,6 +241,57 @@ __device__ __forceinline__ float q4_k_block_dot_q8_1_warp(
     return acc;
 }
 
+__device__ __forceinline__ float q4_k_quad_dot_q8_1_lane(
+    const block_q4_K* __restrict__ row_blocks,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    int b,
+    int num_blocks,
+    int lane
+) {
+    // 8 lanes per block_q4_K -> 4 blocks processed in parallel per warp with 128-bit uint4 loads
+    int b_idx = b + (lane >> 3);
+    if (b_idx >= num_blocks) return 0.0f;
+
+    int sub = lane & 7;         // 0..7 (16B slice of qs[128])
+    int j = sub >> 1;           // 0..3
+    int h_off = (sub & 1) * 16; // 0 or 16
+
+    const block_q4_K& blk = row_blocks[b_idx];
+    uint4 hdr = *reinterpret_cast<const uint4*>(&blk);
+    half2 d_dmin = *reinterpret_cast<const half2*>(&hdr.x);
+    float d = __half2float(__low2half(d_dmin));
+    float dmin = __half2float(__high2half(d_dmin));
+
+    uint8_t sc1, m1, sc2, m2;
+    get_scale_min_k4_u32(j * 2 + 0, hdr.y, hdr.z, hdr.w, sc1, m1);
+    get_scale_min_k4_u32(j * 2 + 1, hdr.y, hdr.z, hdr.w, sc2, m2);
+
+    uint4 q16 = *reinterpret_cast<const uint4*>(blk.qs + sub * 16);
+    const giggle_block_q8_1* x_blk = x_q8 + b_idx * 8;
+    const giggle_block_q8_1& x0 = x_blk[j * 2 + 0];
+    const giggle_block_q8_1& x1 = x_blk[j * 2 + 1];
+
+    uint4 x_lo = *reinterpret_cast<const uint4*>(x0.qs + h_off);
+    uint4 x_hi = *reinterpret_cast<const uint4*>(x1.qs + h_off);
+
+    int dot_lo = __dp4a((int)(q16.x & 0x0F0F0F0Fu), (int)x_lo.x, 0);
+    dot_lo     = __dp4a((int)(q16.y & 0x0F0F0F0Fu), (int)x_lo.y, dot_lo);
+    dot_lo     = __dp4a((int)(q16.z & 0x0F0F0F0Fu), (int)x_lo.z, dot_lo);
+    dot_lo     = __dp4a((int)(q16.w & 0x0F0F0F0Fu), (int)x_lo.w, dot_lo);
+
+    int dot_hi = __dp4a((int)((q16.x >> 4) & 0x0F0F0F0Fu), (int)x_hi.x, 0);
+    dot_hi     = __dp4a((int)((q16.y >> 4) & 0x0F0F0F0Fu), (int)x_hi.y, dot_hi);
+    dot_hi     = __dp4a((int)((q16.z >> 4) & 0x0F0F0F0Fu), (int)x_hi.z, dot_hi);
+    dot_hi     = __dp4a((int)((q16.w >> 4) & 0x0F0F0F0Fu), (int)x_hi.w, dot_hi);
+
+    float acc = (d * (float)sc1 * x0.d) * (float)dot_lo
+              + (d * (float)sc2 * x1.d) * (float)dot_hi;
+    if ((sub & 1) == 0) {
+        acc -= dmin * ((float)m1 * x0.s + (float)m2 * x1.s);
+    }
+    return acc;
+}
+
 template <int ArchPath>
 __global__ void gemv_q4_k_q8_1_kernel(
     const void* __restrict__ W_blocks,
@@ -259,8 +310,8 @@ __global__ void gemv_q4_k_q8_1_kernel(
     const block_q4_K* row_blocks = ((const block_q4_K*)W_blocks) + (size_t)warp_id * num_blocks;
 
     float acc = 0.0f;
-    for (int b = 0; b < num_blocks; ++b) {
-        acc += q4_k_block_dot_q8_1_warp(row_blocks[b], x_q8 + b * 8, lane);
+    for (int b = 0; b < num_blocks; b += 4) {
+        acc += q4_k_quad_dot_q8_1_lane(row_blocks, x_q8, b, num_blocks, lane);
     }
 
     acc = warp_reduce_sum(acc);

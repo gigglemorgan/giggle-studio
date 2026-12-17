@@ -5,10 +5,11 @@
 
 #define QK8_1 32
 
-// 40-byte Q8_1 block: FP32 scale d and precomputed weighted sum s = d * sum(qs[0..31]).
-// 4-byte aligned for all blocks so int32_t / __dp4a loads on qs are always aligned.
-struct __align__(4) giggle_block_q8_1 {
+// 48-byte Q8_1 block: 16-byte aligned header + 32 x int8_t qs so uint4 loads on qs are always 16-byte aligned.
+struct __align__(16) giggle_block_q8_1 {
     float d;
     float s;
+    float _pad0;
+    float _pad1;
     int8_t qs[QK8_1];
 };
