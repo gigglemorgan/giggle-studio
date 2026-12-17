@@ -10,57 +10,49 @@ struct block_q6_K {
     half    d;
 };
 
-__device__ __forceinline__ float gemv_q6_k_dot_row(
-    const block_q6_K* __restrict__ row_blocks,
-    const half* __restrict__ x,
-    int num_blocks,
+__device__ __forceinline__ float q6_k_block_dot_lane(
+    const block_q6_K& blk,
+    const half* __restrict__ x_blk,
     int lane
 ) {
-    float acc = 0.0f;
+    float d = __half2float(blk.d);
+    const uint8_t* ql_base = blk.ql;
+    const uint8_t* qh_base = blk.qh;
+    const int8_t*  sc_base = blk.scales;
+    int is = lane >> 4;
+    float blk_acc = 0.0f;
 
-    for (int b = 0; b < num_blocks; ++b) {
-        float d = __half2float(row_blocks[b].d);
-        const uint8_t* ql_base = row_blocks[b].ql;
-        const uint8_t* qh_base = row_blocks[b].qh;
-        const int8_t*  sc_base = row_blocks[b].scales;
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const uint8_t* ql = ql_base + n * 64;
+        const uint8_t* qh = qh_base + n * 32;
+        const int8_t*  sc = sc_base + n * 8;
+        int x_offset = n * 128;
 
-        int block_x_offset = b * QK_K;
+        uint8_t ql_a = ql[lane + 0];
+        uint8_t ql_b = ql[lane + 32];
+        uint8_t qh_v = qh[lane];
 
-        #pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            const uint8_t* ql = ql_base + n * 64;
-            const uint8_t* qh = qh_base + n * 32;
-            const int8_t*  sc = sc_base + n * 8;
-            int x_offset = block_x_offset + n * 128;
+        int8_t q1 = (int8_t)((ql_a & 0xF) | (((qh_v >> 0) & 3) << 4)) - 32;
+        int8_t q2 = (int8_t)((ql_b & 0xF) | (((qh_v >> 2) & 3) << 4)) - 32;
+        int8_t q3 = (int8_t)((ql_a  >> 4) | (((qh_v >> 4) & 3) << 4)) - 32;
+        int8_t q4 = (int8_t)((ql_b  >> 4) | (((qh_v >> 6) & 3) << 4)) - 32;
 
-            int is = lane / 16;
-            int8_t q1 = (int8_t)((ql[lane +  0] & 0xF) | (((qh[lane] >> 0) & 3) << 4)) - 32;
-            int8_t q2 = (int8_t)((ql[lane + 32] & 0xF) | (((qh[lane] >> 2) & 3) << 4)) - 32;
-            int8_t q3 = (int8_t)((ql[lane +  0]  >> 4) | (((qh[lane] >> 4) & 3) << 4)) - 32;
-            int8_t q4 = (int8_t)((ql[lane + 32]  >> 4) | (((qh[lane] >> 6) & 3) << 4)) - 32;
+        float x1 = __half2float(x_blk[x_offset + lane +  0]);
+        float x2 = __half2float(x_blk[x_offset + lane + 32]);
+        float x3 = __half2float(x_blk[x_offset + lane + 64]);
+        float x4 = __half2float(x_blk[x_offset + lane + 96]);
 
-            float w1 = d * (float)sc[is + 0] * (float)q1;
-            float w2 = d * (float)sc[is + 2] * (float)q2;
-            float w3 = d * (float)sc[is + 4] * (float)q3;
-            float w4 = d * (float)sc[is + 6] * (float)q4;
-
-            float x1 = __half2float(x[x_offset + lane +  0]);
-            float x2 = __half2float(x[x_offset + lane + 32]);
-            float x3 = __half2float(x[x_offset + lane + 64]);
-            float x4 = __half2float(x[x_offset + lane + 96]);
-
-            float prod = w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4;
-            prod = warp_reduce_sum(prod);
-            if (lane == 0) {
-                acc += prod;
-            }
-        }
+        blk_acc += (float)sc[is + 0] * (float)q1 * x1
+                 + (float)sc[is + 2] * (float)q2 * x2
+                 + (float)sc[is + 4] * (float)q3 * x3
+                 + (float)sc[is + 6] * (float)q4 * x4;
     }
 
-    return acc;
+    return d * blk_acc;
 }
 
-// GEMV for Q6_K weights and FP16 activations (batch=1 decode)
+// 1 warp per output row
 template <int ArchPath>
 __global__ void gemv_q6_k_kernel(
     const void* __restrict__ W_blocks,
@@ -77,12 +69,62 @@ __global__ void gemv_q6_k_kernel(
 
     int num_blocks = K / QK_K;
     const block_q6_K* row_blocks = ((const block_q6_K*)W_blocks) + (size_t)warp_id * num_blocks;
-    float acc = gemv_q6_k_dot_row(row_blocks, x, num_blocks, lane);
 
+    float acc = 0.0f;
+    for (int b = 0; b < num_blocks; ++b) {
+        acc += q6_k_block_dot_lane(row_blocks[b], x + b * QK_K, lane);
+    }
+
+    acc = warp_reduce_sum(acc);
     if (lane == 0) {
         if (bias) acc += __half2float(bias[warp_id]);
         if (residual) acc += __half2float(residual[warp_id]);
         y[warp_id] = __float2half(acc);
+    }
+}
+
+// Multi-warp per output row (1 block per row for smaller M)
+template <int ArchPath>
+__global__ void gemv_q6_k_multirow_block_kernel(
+    const void* __restrict__ W_blocks,
+    const half* __restrict__ x,
+    const half* __restrict__ bias,
+    const half* __restrict__ residual,
+    half* __restrict__ y,
+    int M,
+    int K
+) {
+    int row = blockIdx.x;
+    if (row >= M) return;
+
+    int num_blocks = K / QK_K;
+    const block_q6_K* row_blocks = ((const block_q6_K*)W_blocks) + (size_t)row * num_blocks;
+
+    constexpr int num_warps = GiggleArchTraits<ArchPath>::gemv_threads_per_block / WARP_SIZE;
+    int wid = threadIdx.x / WARP_SIZE;
+    int lane = threadIdx.x % WARP_SIZE;
+
+    float acc = 0.0f;
+    for (int b = wid; b < num_blocks; b += num_warps) {
+        acc += q6_k_block_dot_lane(row_blocks[b], x + b * QK_K, lane);
+    }
+
+    acc = warp_reduce_sum(acc);
+    __shared__ float smem[8];
+    if (lane == 0) {
+        smem[wid] = acc;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < num_warps; ++w) {
+            total += smem[w];
+        }
+        if (bias) total += __half2float(bias[row]);
+        if (residual) total += __half2float(residual[row]);
+        y[row] = __float2half(total);
     }
 }
 
@@ -101,8 +143,13 @@ __global__ void gemv_q6_k_f32_kernel(
 
     int num_blocks = K / QK_K;
     const block_q6_K* row_blocks = ((const block_q6_K*)W_blocks) + (size_t)warp_id * num_blocks;
-    float acc = gemv_q6_k_dot_row(row_blocks, x, num_blocks, lane);
 
+    float acc = 0.0f;
+    for (int b = 0; b < num_blocks; ++b) {
+        acc += q6_k_block_dot_lane(row_blocks[b], x + b * QK_K, lane);
+    }
+
+    acc = warp_reduce_sum(acc);
     if (lane == 0) {
         y[warp_id] = acc;
     }
@@ -121,11 +168,17 @@ static inline void launch_gemv_q6_k_arch(
 ) {
     constexpr int threads_per_block = GiggleArchTraits<ArchPath>::gemv_threads_per_block;
     constexpr int warps_per_block = threads_per_block / WARP_SIZE;
-    int num_blocks = (M + warps_per_block - 1) / warps_per_block;
 
-    gemv_q6_k_kernel<ArchPath><<<num_blocks, threads_per_block, 0, stream>>>(
-        W_blocks, x, bias, residual, y, M, K
-    );
+    if (M <= 1024 && (K / QK_K) >= warps_per_block) {
+        gemv_q6_k_multirow_block_kernel<ArchPath><<<M, threads_per_block, 0, stream>>>(
+            W_blocks, x, bias, residual, y, M, K
+        );
+    } else {
+        int num_blocks = (M + warps_per_block - 1) / warps_per_block;
+        gemv_q6_k_kernel<ArchPath><<<num_blocks, threads_per_block, 0, stream>>>(
+            W_blocks, x, bias, residual, y, M, K
+        );
+    }
 }
 
 template <int ArchPath>

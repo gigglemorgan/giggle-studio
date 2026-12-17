@@ -166,6 +166,7 @@ __device__ __forceinline__ float dot_row_q6_k(
         const uint8_t* qh_base = row_blocks[b].qh;
         const int8_t* sc_base = row_blocks[b].scales;
         int block_x_offset = b * 256;
+        float blk_acc = 0.0f;
 
         #pragma unroll
         for (int n = 0; n < 2; ++n) {
@@ -174,27 +175,27 @@ __device__ __forceinline__ float dot_row_q6_k(
             const int8_t* sc = sc_base + n * 8;
             int x_offset = block_x_offset + n * 128;
 
-            int is = lane / 16;
-            int8_t q1 = (int8_t)((ql[lane + 0] & 0xF) | (((qh[lane] >> 0) & 3) << 4)) - 32;
-            int8_t q2 = (int8_t)((ql[lane + 32] & 0xF) | (((qh[lane] >> 2) & 3) << 4)) - 32;
-            int8_t q3 = (int8_t)((ql[lane + 0] >> 4) | (((qh[lane] >> 4) & 3) << 4)) - 32;
-            int8_t q4 = (int8_t)((ql[lane + 32] >> 4) | (((qh[lane] >> 6) & 3) << 4)) - 32;
+            int is = lane >> 4;
+            uint8_t ql_a = ql[lane + 0];
+            uint8_t ql_b = ql[lane + 32];
+            uint8_t qh_v = qh[lane];
 
-            float w1 = d * (float)sc[is + 0] * (float)q1;
-            float w2 = d * (float)sc[is + 2] * (float)q2;
-            float w3 = d * (float)sc[is + 4] * (float)q3;
-            float w4 = d * (float)sc[is + 6] * (float)q4;
+            int8_t q1 = (int8_t)((ql_a & 0xF) | (((qh_v >> 0) & 3) << 4)) - 32;
+            int8_t q2 = (int8_t)((ql_b & 0xF) | (((qh_v >> 2) & 3) << 4)) - 32;
+            int8_t q3 = (int8_t)((ql_a >> 4) | (((qh_v >> 4) & 3) << 4)) - 32;
+            int8_t q4 = (int8_t)((ql_b >> 4) | (((qh_v >> 6) & 3) << 4)) - 32;
 
             float x1 = __half2float(x[x_offset + lane + 0]);
             float x2 = __half2float(x[x_offset + lane + 32]);
             float x3 = __half2float(x[x_offset + lane + 64]);
             float x4 = __half2float(x[x_offset + lane + 96]);
 
-            float prod = warp_reduce_sum(w1 * x1 + w2 * x2 + w3 * x3 + w4 * x4);
-            if (lane == 0) {
-                acc += prod;
-            }
+            blk_acc += (float)sc[is + 0] * (float)q1 * x1
+                     + (float)sc[is + 2] * (float)q2 * x2
+                     + (float)sc[is + 4] * (float)q3 * x3
+                     + (float)sc[is + 6] * (float)q4 * x4;
         }
+        acc += d * blk_acc;
     }
-    return acc;
+    return warp_reduce_sum(acc);
 }
