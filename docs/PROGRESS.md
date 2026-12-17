@@ -1,7 +1,8 @@
 # Giggle Studio - Project Progress & Verification Log
 
-**Current Status:** All Roadmap Phases (1 through 6b) 100% Completed & Verified.
-**Autonomous Mode:** Turbo Mode (Finished).
+**NEXT STEP: A.2 - Document exact floor model formula in docs/ENGINE.md and info --vram, recompute and regenerate M2a.a/b VRAM CSV/JSON**
+**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step A.1 completed; moving to Step A.2.
+**Autonomous Mode:** Turbo Mode (Unattended 7h session).
 
 ---
 
@@ -428,6 +429,20 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
 4. **Parity & Unit Tests:**
    - `Qwen2.5-0.5B` streamed parity (`512 tok + 256 greedy`, `docs/benchmarks/m2a_b_qwen05b_parity.json`): `Max Abs Diff 0.169282`, `Mean KL 0.000023`, `Cosine 0.999995`, `Top-1 100.00%`, `Greedy 256 tok: 100% identical`, **PASSED**.
    - `engine/tests/test_embedding_quant.py`: `3/3 passed` (`Q5_0`/`Q8_0`/`Q4_K`/`Q6_K` row-dequant vs `gguf`, tied `Q4_K` sharing without `output.weight`, `host_embd` logit equivalence).
+
+---
+
+## 11. Unattended Session (ROADMAP UPDATE 3.2): Step A Closure & M2a/M2h/M2b
+
+### A.1 V1 Redefinition & `llama.cpp` CPU Embedding Placement Verification
+- **V1 Redefined (`docs/ENGINE.md`, `docs/DECISIONS.md` ADR-008):** (a) steady state after load and after 256 generated tokens with lazy KV $\le 90\%$ of `llama.cpp` default; (b) full 4096-token context with `f16` KV $\le 100\%$ (parity or better). Ratio to `llama.cpp` printed alongside every VRAM and speed metric.
+- **`llama.cpp` Source Verification (`data/third_party/llama.cpp/src/llama-model.cpp:1963-1975`, `llama-model-loader.cpp:1371-1377`):** `pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list }` (*"there is very little benefit to offloading the input layer, so always keep it on the CPU"*), while `output` (`LLM_TENSOR_LAYER_OUTPUT`) is placed on `CUDA0`.
+- **Verified Runtime Logs (`llama-completion -ngl 99 -c 4096 -lv 4` under `scripts/gpu_run.sh`):**
+  - `0.5B`: `CPU_Mapped = 89.26 MiB` (`token_embd.weight` `Q5_0`), `CUDA0 model = 373.73 MiB`, `CUDA0 KV = 48.00 MiB`, `CUDA0 compute = 307.77 MiB`.
+  - `3B`: `CPU_Mapped = 166.92 MiB` (`token_embd.weight` `Q4_K`), `CUDA0 model = 1834.83 MiB`, `CUDA0 KV = 144.00 MiB`, `CUDA0 compute = 316.77 MiB`.
+  - `8B`: `CPU_Mapped = 281.81 MiB` (`token_embd.weight` `Q4_K`), `CUDA0 model = 4403.49 MiB`, `CUDA0 KV = 512.00 MiB`, `CUDA0 compute = 286.52 MiB`.
+- **GGUF Tied vs Untied Audit:** All three matrix GGUFs (`0.5B`, `3B`, `8B`) actually store a separate `output.weight` tensor (`Q8_0` 137.94 MiB / `Q6_K` 243.43 MiB / `Q6_K` 410.98 MiB).
+
 
 
 

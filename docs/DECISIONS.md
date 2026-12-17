@@ -87,3 +87,13 @@ This document records the foundational architectural, security, and licensing de
   - Static analysis is default and mandatory.
   - Samples are NEVER executed directly on the host operating system.
   - Dynamic analysis is strictly opt-in and restricted to bubblewrap or VM backends with explicit UI warning banners.
+
+---
+
+## ADR-008: Unattended Session Defaults — V1 Target Redefinition & `token_embd` Placement
+- **Status:** Accepted (ROADMAP UPDATE 3.1 / 3.2)
+- **Context:**
+  `llama.cpp` (`commit 9b2d800`, `llama-model.cpp:1965`) keeps `token_embd.weight` on `CPU_Mapped` (`dev_input = cpu_dev`) by default even with `-ngl 99`. Thus, `giggle-engine` with `host_embd=True` matches `llama.cpp`'s embedding placement (`73% / 99% / 98%` of `llama.cpp` `smi_proc_peak` at full `n_ctx=4096` `f16` KV), while GPU-resident quantized `token_embd.weight` costs `+89–282 MiB` (`83% / 105% / 103%`).
+- **Decision:**
+  - Fix V1 as: (a) steady state after load and after 256 generated tokens with lazy KV $\le 90\%$ of `llama.cpp` default; (b) full 4096-token context with `f16` KV $\le 100\%$ (parity or better).
+  - Keep `host_embd` configurable (`host_embd=True` enabled for untied models in low-VRAM profiles and when comparing against `llama.cpp`'s CPU-input-embedding default; tied GGUFs without `output.weight` automatically keep `token_embd.weight` quantized in VRAM and alias `output_weight`).

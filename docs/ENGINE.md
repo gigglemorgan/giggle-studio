@@ -22,7 +22,13 @@ Giggle Engine is Giggle Studio's open-source (Apache-2.0) **experimental** CUDA 
 
 - **Target Hardware:** NVIDIA GeForce RTX 5070 12GB VRAM (Blackwell `sm_120`, Compute Capability 12.0)
 - **Target Model Matrix:** `Qwen2.5-0.5B-Instruct`, `Qwen2.5-3B-Instruct`, `Meta-Llama-3.1-8B-Instruct` (all `Q4_K_M`, `n_ctx=4096`)
-- **Primary Performance & Memory Targets (M2–M4):** Pure single-stream decode $\ge 100\%$ of `llama.cpp` median on $\ge 2$ of the 3 target models and $\ge 95\%$ on the third; prompt processing (`pp512`) $\ge 90\%$ (scheduled in M4); peak VRAM $\le$ `llama.cpp` $+ 5\%$.
+- **Primary Performance & Memory Targets (M2–M4, ROADMAP UPDATE 3.2):**
+  - **S (Speed):** Pure single-stream decode $\ge 100\%$ of `llama.cpp` median on $\ge 2$ of the 3 target models and $\ge 95\%$ on the third; prompt processing (`pp512`, `pp4096`) $\ge 90\%$ (scheduled in M4). Ratio to `llama.cpp` is reported next to every speed and VRAM metric.
+  - **V1 (n_ctx 4096 VRAM, fixed in Update 3.1/3.2):**
+    - **(a) Steady state after load and after 256 generated tokens with lazy KV:** $\le 90\%$ of `llama.cpp` default configuration across all 3 models.
+    - **(b) Full 4096-token context with f16 KV:** $\le 100\%$ of `llama.cpp` default (parity or better).
+  - **V2 (n_ctx 32768 VRAM):** With low-VRAM KV settings (quantized KV + lazy allocation): $\le 65\%$ of `llama.cpp` default and $\le 95\%$ of `llama.cpp` best low-VRAM configuration (flash attention on, `-ctk/-ctv q8_0` and `q4_0`, small `-b/-ub`).
+  - **V3 (Allocator Accounting):** Every device allocation accounted vs theoretical floor; total within $+3\%$ of floor.
 - **Fallback Backend:** `llama.cpp` built from source remains an independent selectable backend and reference benchmark baseline.
 
 ---
@@ -177,4 +183,20 @@ Milestone M1 delivers an **experimental** naive CUDA inference engine compiled f
 - **Decode Speed Gap (`35%–46%`):** Naive M1 decode kernels use scalar/warp-per-row FP16 activations without `Q8_1`/`dp4a` activation quantization, 128-bit weight repacking, fused QKV/SwiGLU projections, or CUDA Graphs. Closing this gap to $\ge 100\%$ of `llama.cpp` is the goal of **M2** and **M3**.
 - **Prefill Speed:** Current M1 prefill processes prompts via a sequential **token-by-token GEMV loop**, yielding $0.6\%–0.9\%$ of `llama.cpp` batched prefill; cuBLAS/CUTLASS batched GEMM + FlashAttention prefill is scheduled for **M4**.
 - **VRAM Footprint:** Removing M1's asymmetric measurement baseline refutes the earlier `"~5x less memory"` claim: `giggle-engine` currently uses **+17%–23% more VRAM** on 3B/8B because `token_embd.weight` is dequantized to FP16 on load (e.g., ~1,002 MiB vs ~280 MiB quantized on 8B) plus fixed context scratch. Keeping `token_embd` quantized and tightening workspace buffers is scheduled for **M2**.
+
+---
+
+## 7. Milestone M2a: Embedding Placement & `llama.cpp` Buffer Architecture
+
+### 7.1 Why `llama.cpp` Keeps Input Embeddings on CPU by Default
+Inspection of `data/third_party/llama.cpp/src/llama-model.cpp` (`commit 9b2d800`, lines 1963–1975) and `src/llama-model-loader.cpp` (lines 1371–1377) confirms how `llama.cpp` assigns buffers even with `-ngl 99`:
+- **Input layer (`LLM_TENSOR_LAYER_INPUT`, i.e., `token_embd.weight` for `GGML_OP_GET_ROWS`):** `pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };` with explicit comment: *"there is very little benefit to offloading the input layer, so always keep it on the CPU"*.
+- **Output layer (`LLM_TENSOR_LAYER_OUTPUT`, i.e., `output.weight` and `output_norm.weight`):** assigned via `get_layer_buft_list(n_layer_all)` to `CUDA0` (`dev_output`). For models with tied embeddings in GGUF (no separate `output.weight`), `models/qwen2.cpp` and `models/llama.cpp` create a `TENSOR_DUPLICATED` output tensor on `CUDA0`, keeping `token_embd.weight` on `CPU_Mapped` and `output` on `CUDA0`.
+- **Verified Runtime Logs (`llama-completion -ngl 99 -c 4096 -lv 4`):**
+  - `qwen2.5-0.5b-instruct-q4_k_m.gguf`: `CPU_Mapped = 89.26 MiB` (`token_embd.weight`, `Q5_0`), `CUDA0 model = 373.73 MiB` (`weights.layer` 235.63 + `output.weight` `Q8_0` 137.94), `CUDA0 KV = 48.00 MiB`, `CUDA0 compute = 307.77 MiB`.
+  - `qwen2.5-3b-instruct-q4_k_m.gguf`: `CPU_Mapped = 166.92 MiB` (`token_embd.weight`, `Q4_K`), `CUDA0 model = 1834.83 MiB` (`weights.layer` 1590.93 + `output.weight` `Q6_K` 243.43), `CUDA0 KV = 144.00 MiB`, `CUDA0 compute = 316.77 MiB`.
+  - `Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf`: `CPU_Mapped = 281.81 MiB` (`token_embd.weight`, `Q4_K`), `CUDA0 model = 4403.49 MiB` (`weights.layer` 3992.00 + `output.weight` `Q6_K` 410.98), `CUDA0 KV = 512.00 MiB`, `CUDA0 compute = 286.52 MiB`.
+
+This explains why `giggle-engine` with `host_embd=True` achieves near-parity (`73%` / `99%` / `98%` of `llama.cpp` `smi_proc_peak` at `n_ctx=4096` with preallocated f16 KV), whereas keeping `token_embd.weight` on GPU (`83%` / `105%` / `103%`) uses `89–282 MiB` more weight VRAM than `llama.cpp` default. Note also that all three matrix GGUFs (`0.5B`, `3B`, `8B`) actually store a separate `output.weight` tensor in the GGUF file (they are **untied** in the GGUF files despite HF `0.5B`/`3B` using tied weights during training).
+
 
