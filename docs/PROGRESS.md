@@ -1,7 +1,7 @@
 # Giggle Studio - Project Progress & Verification Log
 
-**NEXT STEP: B - M2a.c: Lazy paged KV cache (blocks, f16/q8_0/q4_0 separate K/V, fused dequant in attention, prefix-cache compatible, quality gates & speed)**
-**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step A (M2a.a/b closure) completed; starting Step B (M2a.c).
+**NEXT STEP: C - M2a.d scratch minimization, M2a.e CUDA context/module/slab overhead, M2a.f full VRAM & speed report at n_ctx 4096 and 32768**
+**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step B (M2a.c) completed; starting Step C (M2a.d/e/f).
 **Autonomous Mode:** Turbo Mode (Unattended 7h session).
 
 ---
@@ -472,6 +472,24 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
   - `Qwen2.5-3B`: `giggle-engine` `2616 -> 2616 -> 2616 -> 2616` (`kv=144.00 MiB`) vs `llama.cpp` `2462 -> 2482 -> 2482 -> 2482` (**105.40%** at 4096).
   - `Llama-3.1-8B`: `giggle-engine` `5562 -> 5562 -> 5562 -> 5562` (`kv=512.00 MiB`) vs `llama.cpp` `5368 -> 5388 -> 5388 -> 5388` (**103.23%** at 4096).
 - **Step A (M2a.a/b Review Closure) COMPLETE.**
+
+### B. Milestone M2a.c: Lazy Paged KV Cache (`f16` / `q8_0` / `q4_0`)
+- **Implemented (`engine/include/giggle_engine.h`, `engine/kernels/{rope,attention}.cu`, `engine/src/giggle_engine.cu`, `engine/python/giggle_engine.py`, ADR-009):**
+  - `16`-token logical KV pages with adaptive lazy slabs (`4` pages up to 256 tok, `16` pages beyond; `0 MiB` at load), separate `kv_k`/`kv_v` (`f16`, `q8_0`, `q4_0`), `d_k_pages`/`d_v_pages` indirection (prefix-cache compatible), `giggle_release_kv_cache`.
+  - Fused online-softmax attention (`~1.1 KB` O(1) shared memory, verified up to `n_ctx=32768`) + Rademacher-FWHT rotation for quantized K/V (`engine/tests/test_paged_kv.py`: `6/6 passed`; `test_embedding_quant.py`: `4/4 passed`).
+- **Lazy Paged `f16` KV Curve (`n_ctx=4096`, `host_embd=True` vs `llama.cpp` default):**
+  - `0.5B`: `0 tok = 622` (`69.57%`), `256 tok = 622` (`68.05%`), `1024 tok = 634` (`69.37%`), `4096 tok = 682` (`74.62%`).
+  - `3B`: `0 tok = 2304` (`93.58%`), `256 tok = 2320` (`93.47%`), `1024 tok = 2356` (`94.92%`), `4096 tok = 2500` (`100.72%`).
+  - `8B`: `0 tok = 4768` (`88.82%`), `256 tok = 4800` (`89.09%`), `1024 tok = 4896` (`90.87%`), `4096 tok = 5280` (`97.99%`).
+- **Quality Gates (`2048` tok + `256` greedy vs `f16` KV, `docs/benchmarks/m2a_c_kv_quality.csv`):**
+  - `q8_0/q4_0` **PASSED** `<= +2.0%` PPL gate on ALL 3 models (`0.5B`: `+1.749%`, `3B`: `-0.097%` & 256=identical, `8B`: `+0.105%`).
+  - `q8_0/q8_0` **PASSED** on `3B` (`+0.182%`, 256=identical); on `0.5B` `+1.210%` (`> +0.5%`, `div=9`, **FAIL** due to `attn_k.bias` up to `214`); on `8B` PPL `-0.042%` (`cos=0.999980`) but `div=33` (**FAIL** greedy gate).
+  - `q4_0/q4_0` **FAILED** on all 3 (`0.5B`: `+711.5%`, `3B`: `+146.4%`, `8B`: `+2.003%`).
+- **Decode Speed Impact (`tg256`, `10` runs, `docs/benchmarks/m2a_c_speed_*.csv`):**
+  - `f16/f16`: `317.98` (`44.50%`), `99.74` (`39.42%`), `49.77` (`39.65%`).
+  - `q8_0/q8_0`: `299.91` (`-5.68%`, `45.15%` vs `llama -fa on`), `96.99` (`-2.76%`, `40.24%`), `48.81` (`-1.93%`, `40.00%`).
+  - `q8_0/q4_0`: `306.61` (`-3.58%`, `47.10%` vs `llama -fa on`), `97.10` (`-2.65%`, `40.50%`), `49.38` (`-0.78%`, `40.75%`).
+
 
 
 

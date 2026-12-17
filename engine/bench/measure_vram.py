@@ -101,7 +101,13 @@ def _mib(num_bytes: int | float) -> float:
 
 
 def _measure_giggle_worker(
-    model_path: str, n_ctx: int, prompt_len: int, gen_len: int, host_embd: bool = False
+    model_path: str,
+    n_ctx: int,
+    prompt_len: int,
+    gen_len: int,
+    host_embd: bool = False,
+    kv_k: str = "f16",
+    kv_v: str = "f16",
 ) -> None:
     """Child-process worker measuring GiggleEngine VRAM cleanly."""
     from engine.python.giggle_engine import GiggleEngine, cuda_mem_get_info
@@ -115,19 +121,12 @@ def _measure_giggle_worker(
     base_free, total_bytes = cuda_mem_get_info()
     smi_ctx_mb = query_process_vram_mb(pid)
 
-    engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd)
+    engine = GiggleEngine(
+        model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd, kv_k=kv_k, kv_v=kv_v
+    )
     after_load_free, _ = cuda_mem_get_info()
     smi_load = query_nvidia_smi_used_mb()
     smi_proc_load = query_process_vram_mb(pid)
-    bd = engine.get_vram_breakdown()
-    est = estimate_vram(
-        model_path,
-        n_ctx=n_ctx,
-        kv_k="f16",
-        kv_v="f16",
-        embd_mode="host_pinned" if host_embd else "quantized",
-        cuda_context_bytes=int(smi_ctx_mb * 1024 * 1024) if smi_ctx_mb > 0 else 162 * 1024 * 1024,
-    )
 
     prompt = [100 + (i * 7) % 1000 for i in range(prompt_len)]
     engine.reset_kv_cache()
@@ -138,6 +137,16 @@ def _measure_giggle_worker(
     after_run_free, _ = cuda_mem_get_info()
     smi_peak = max(smi_load, query_nvidia_smi_used_mb())
     smi_proc_peak = max(smi_proc_load, query_process_vram_mb(pid))
+    bd = engine.get_vram_breakdown()
+    est = estimate_vram(
+        model_path,
+        n_ctx=n_ctx,
+        kv_k=kv_k,
+        kv_v=kv_v,
+        kv_tokens=prompt_len + gen_len,
+        embd_mode="host_pinned" if host_embd else "quantized",
+        cuda_context_bytes=int(smi_ctx_mb * 1024 * 1024) if smi_ctx_mb > 0 else 162 * 1024 * 1024,
+    )
 
     engine.close()
     del engine
@@ -194,7 +203,13 @@ def _measure_giggle_worker(
 
 
 def measure_giggle_subprocess(
-    model_path: str, n_ctx: int, prompt_len: int, gen_len: int, host_embd: bool = False
+    model_path: str,
+    n_ctx: int,
+    prompt_len: int,
+    gen_len: int,
+    host_embd: bool = False,
+    kv_k: str = "f16",
+    kv_v: str = "f16",
 ) -> VRAMResult:
     cmd = [
         sys.executable,
@@ -208,6 +223,10 @@ def measure_giggle_subprocess(
         str(prompt_len),
         "--gen-len",
         str(gen_len),
+        "--type-k",
+        kv_k,
+        "--type-v",
+        kv_v,
     ]
     if host_embd:
         cmd.append("--host-embd")
@@ -248,7 +267,15 @@ def measure_giggle_subprocess(
 
 
 def measure_llamacpp_subprocess(
-    model_path: str, n_ctx: int, prompt_len: int, gen_len: int, flash_attn: str = "auto"
+    model_path: str,
+    n_ctx: int,
+    prompt_len: int,
+    gen_len: int,
+    flash_attn: str = "auto",
+    type_k: str = "f16",
+    type_v: str = "f16",
+    n_batch: int = 2048,
+    n_ubatch: int = 512,
 ) -> VRAMResult:
     if not LLAMA_PROBE_BIN.is_file():
         raise FileNotFoundError(
@@ -267,12 +294,20 @@ def measure_llamacpp_subprocess(
         str(LLAMA_BACKEND_DIR),
         "--n-ctx",
         str(n_ctx),
+        "--n-batch",
+        str(n_batch),
+        "--n-ubatch",
+        str(n_ubatch),
         "--prompt-len",
         str(prompt_len),
         "--gen-len",
         str(gen_len),
         "--flash-attn",
         flash_attn,
+        "--type-k",
+        type_k,
+        "--type-v",
+        type_v,
     ]
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -317,7 +352,11 @@ def measure_llamacpp_subprocess(
 
 
 def _measure_giggle_curve_worker(
-    model_path: str, n_ctx: int, host_embd: bool = False
+    model_path: str,
+    n_ctx: int,
+    host_embd: bool = False,
+    kv_k: str = "f16",
+    kv_v: str = "f16",
 ) -> None:
     """Measure GiggleEngine VRAM at checkpoints 0 (load), 256, 1024, n_ctx."""
     from engine.python.giggle_engine import GiggleEngine, cuda_mem_get_info
@@ -326,7 +365,9 @@ def _measure_giggle_curve_worker(
     cuda_mem_get_info()
     base_free, total_bytes = cuda_mem_get_info()
 
-    engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd)
+    engine = GiggleEngine(
+        model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd, kv_k=kv_k, kv_v=kv_v
+    )
     checkpoints: list[dict[str, float | int]] = []
 
     def _snap(tokens: int) -> None:
@@ -447,6 +488,10 @@ def _run_vram_curve(args: argparse.Namespace) -> None:
             model_path,
             "--n-ctx",
             str(args.n_ctx),
+            "--type-k",
+            args.type_k,
+            "--type-v",
+            args.type_v,
         ]
         if args.host_embd:
             g_cmd.append("--host-embd")
@@ -577,7 +622,13 @@ def main() -> None:
     if args.worker_giggle:
         assert args.single_model is not None
         _measure_giggle_worker(
-            args.single_model, args.n_ctx, args.prompt_len, args.gen_len, host_embd=args.host_embd
+            args.single_model,
+            args.n_ctx,
+            args.prompt_len,
+            args.gen_len,
+            host_embd=args.host_embd,
+            kv_k=args.type_k,
+            kv_v=args.type_v,
         )
         return
     if args.worker_giggle_curve:
@@ -586,6 +637,8 @@ def main() -> None:
             args.single_model,
             args.n_ctx,
             host_embd=args.host_embd,
+            kv_k=args.type_k,
+            kv_v=args.type_v,
         )
         return
 
@@ -602,7 +655,13 @@ def main() -> None:
 
         print(f"\n=== VRAM Audit ({p.name}, n_ctx={args.n_ctx}) ===")
         g_res = measure_giggle_subprocess(
-            model_path, args.n_ctx, args.prompt_len, args.gen_len, host_embd=args.host_embd
+            model_path,
+            args.n_ctx,
+            args.prompt_len,
+            args.gen_len,
+            host_embd=args.host_embd,
+            kv_k=args.type_k,
+            kv_v=args.type_v,
         )
         results.append(g_res)
         print(
@@ -614,7 +673,15 @@ def main() -> None:
         if not args.skip_llamacpp:
             time.sleep(1.0)
             l_res = measure_llamacpp_subprocess(
-                model_path, args.n_ctx, args.prompt_len, args.gen_len, flash_attn=args.flash_attn
+                model_path,
+                args.n_ctx,
+                args.prompt_len,
+                args.gen_len,
+                flash_attn=args.flash_attn,
+                type_k=args.type_k,
+                type_v=args.type_v,
+                n_batch=args.n_batch,
+                n_ubatch=args.n_ubatch,
             )
             l_res.vs_llamacpp_proc_pct = 100.0
             l_res.vs_llamacpp_cuda_pct = 100.0

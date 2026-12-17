@@ -58,7 +58,12 @@ def test_vram_estimator_cli_json(capsys: pytest.CaptureFixture[str]) -> None:
 @pytest.mark.skipif(not MODEL_05B.is_file(), reason="0.5B model not present")
 def test_tagged_pool_matches_prediction() -> None:
     n_ctx = 512
-    pred = estimate_vram(MODEL_05B, n_ctx=n_ctx, kv_k="f16", kv_v="f16")["predicted"]
+    pred_load = estimate_vram(MODEL_05B, n_ctx=n_ctx, kv_k="f16", kv_v="f16", kv_tokens=0)[
+        "predicted"
+    ]
+    pred_256 = estimate_vram(MODEL_05B, n_ctx=n_ctx, kv_k="f16", kv_v="f16", kv_tokens=256)[
+        "predicted"
+    ]
     engine = GiggleEngine(MODEL_05B, precision="native", max_seq_len=n_ctx)
     try:
         bd = engine.get_vram_breakdown()
@@ -72,12 +77,24 @@ def test_tagged_pool_matches_prediction() -> None:
         )
         assert tag_sum == bd["total_pool_bytes"]
         assert bd["total_pool_bytes"] == engine.vram_usage_bytes
-        assert bd["peak_pool_bytes"] >= bd["total_pool_bytes"]
+        assert bd["kv_bytes"] == 0
 
-        # Tagged pool must match estimator prediction to within 1 MiB (actually exact)
-        diff = abs(bd["total_pool_bytes"] - pred["pool_total_bytes"])
-        assert diff <= 1024 * 1024, (
-            f"Pool={bd['total_pool_bytes']} vs Pred={pred['pool_total_bytes']}"
+        # Lazy KV after load must match kv_tokens=0 prediction within 1 MiB
+        diff_load = abs(bd["total_pool_bytes"] - pred_load["pool_total_bytes"])
+        assert diff_load <= 1024 * 1024, (
+            f"Pool={bd['total_pool_bytes']} vs PredLoad={pred_load['pool_total_bytes']}"
         )
+
+        # Generate 256 tokens -> lazy KV grows to exactly 256 tokens (4 slabs * 64 tok)
+        tok, _ = engine.prefill_sample([100], return_logits=False)
+        for pos in range(1, 256):
+            tok, _ = engine.decode_step(tok, pos, return_logits=False)
+        bd256 = engine.get_vram_breakdown()
+        assert bd256["kv_bytes"] == pred_256["kv_bytes"]
+        assert bd256["peak_pool_bytes"] >= bd256["total_pool_bytes"]
+
+        engine.release_kv_cache()
+        bd_rel = engine.get_vram_breakdown()
+        assert bd_rel["kv_bytes"] == 0
     finally:
         engine.close()

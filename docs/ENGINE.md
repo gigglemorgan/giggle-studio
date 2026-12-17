@@ -273,6 +273,60 @@ Measured via `engine/bench/measure_vram.py --curve` (`smi_proc` MiB / `cuda_delt
 
 Both engines reserve full `n_ctx=4096` KV (`48 / 144 / 512 MiB`) up front; `llama.cpp` adds `+20 MiB` on the first token for lazy CUDA compute workspace init (`894->914`, `2462->2482`, `5368->5388`). Raw data: `docs/benchmarks/m2a_b_vram_curve.csv`.
 
+---
+
+## 8. Milestone M2a.c: Lazy Paged KV Cache (`f16` / `q8_0` / `q4_0`)
+
+### 8.1 Architecture
+- **Page & Slab Layout (`engine/include/giggle_engine.h`, `engine/src/giggle_engine.cu`):**
+  - `GIGGLE_KV_BLOCK_TOKENS = 16` tokens per logical page; `n_ctx` is only a capacity cap (`d_k_pages`/`d_v_pages` device page tables: `2 KB` at `n_ctx=4096`, `16 KB` at `n_ctx=32768`).
+  - Zero KV slabs allocated at load (`kv_bytes = 0`). Slabs grow lazily via `ensure_kv_pages_for_pos` (`4` pages = `64` tokens per slab up to 256 tokens; `16` pages = `256` tokens per slab beyond), hitting exact theoretical KV bytes at `256 / 1024 / 4096 / 32768` tokens.
+  - Separate `kv_k` and `kv_v` settings (`f16`, `q8_0`, `q4_0`). Per-page `[L, n_kv, 16, head_dim]` layout places quantized payloads first and per-32-element `half` scales second (`34/32` B/elem for `q8_0`, `18/32` B/elem for `q4_0`).
+  - Prefix-cache compatible: attention reads solely through `d_k_pages[page_id]` / `d_v_pages[page_id]` indirection. `giggle_reset_kv_cache` resets `kv_used_tokens = 0` for O(1) reuse; `giggle_release_kv_cache` frees all KV slabs back to CUDA.
+- **Fused Online-Softmax Attention & Rademacher-FWHT Rotation (`engine/kernels/rope.cu`, `engine/kernels/attention.cu`, ADR-009):**
+  - `decode_attention_paged_kernel` uses streaming online softmax over 16-token pages with fused K/V dequantization in `~1.1 KB` shared memory (`O(1)` in `cur_seq_len`, removing the `16 KB–131 KB` shared-memory limit of M1).
+  - For quantized KV (`q8_0` or `q4_0`), `rope_paged_kernel` applies an orthogonal Rademacher sign flip + Fast Walsh-Hadamard Transform (`fwht_rademacher_shared`) to spread channel outliers (such as `Qwen2.5-0.5B` `blk.8.attn_k.bias max_abs = 214.0`).
+
+### 8.2 Lazy Paged `f16` KV VRAM-vs-Tokens Curve (`n_ctx=4096`, `docs/benchmarks/m2a_c_vram_curve_f16*.csv`)
+Measured `smi_proc` MiB (`ratio vs llama.cpp default`):
+
+| Model (`Q4_K_M`, `n_ctx=4096`) | Engine / Mode | `0` tok (Load) | `256` tok | `1024` tok | `4096` tok |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Qwen2.5-0.5B** | `giggle` (`embd` GPU) | 712 (**79.64%**) | 712 (**77.90%**) | 724 (**79.21%**) | 772 (**84.46%**) |
+| **Qwen2.5-0.5B** | `giggle` (`host_embd=True`) | 622 (**69.57%**) | 622 (**68.05%**) | 634 (**69.37%**) | 682 (**74.62%**) |
+| **Qwen2.5-0.5B** | `llama.cpp` default | 894 (100%) | 914 (100%) | 914 (100%) | 914 (100%) |
+| **Qwen2.5-3B** | `giggle` (`embd` GPU) | 2472 (100.41%) | 2488 (100.24%) | 2524 (101.69%) | 2668 (107.49%) |
+| **Qwen2.5-3B** | `giggle` (`host_embd=True`) | 2304 (93.58%) | 2320 (93.47%) | 2356 (94.92%) | 2500 (100.72%) |
+| **Qwen2.5-3B** | `llama.cpp` default | 2462 (100%) | 2482 (100%) | 2482 (100%) | 2482 (100%) |
+| **Llama-3.1-8B** | `giggle` (`embd` GPU) | 5050 (94.08%) | 5082 (94.32%) | 5178 (96.10%) | 5562 (103.23%) |
+| **Llama-3.1-8B** | `giggle` (`host_embd=True`) | 4768 (**88.82%**) | 4800 (**89.09%**) | 4896 (**90.87%**) | 5280 (**97.99%**) |
+| **Llama-3.1-8B** | `llama.cpp` default | 5368 (100%) | 5388 (100%) | 5388 (100%) | 5388 (100%) |
+
+*(Note: `0.5B` and `8B` with `host_embd=True` already meet V1(a) $\le 90\%$ and V1(b) $\le 100\%$; `3B` carries `+308–360 MiB` CUDA driver allocation overhead from ~324 individual tensor `cudaMalloc` calls, addressed in M2a.e.)*
+
+### 8.3 Quality Gates (`2048` Prompt Tokens + `256` Greedy Tokens vs `f16` KV, `docs/benchmarks/m2a_c_kv_quality.csv`)
+
+| Model | `kv_k / kv_v` | PPL (`f16` -> Quant) | PPL Delta | Gate | Cosine Sim | Top-1 | Greedy `256` Div | Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Qwen2.5-0.5B** | `q8_0 / q8_0` | 79.2548 -> 80.2138 | +1.210% | $\le +0.5\%$, 256=0 | 0.997167 | 91.31% | tok 9 | **FAIL** |
+| **Qwen2.5-0.5B** | `q8_0 / q4_0` | 79.2548 -> 80.6408 | **+1.749%** | $\le +2.0\%$ | 0.995716 | 88.82% | tok 9 | **PASS** |
+| **Qwen2.5-0.5B** | `q4_0 / q4_0` | 79.2548 -> 643.1514 | +711.499% | $\le +2.0\%$ | 0.698628 | 29.98% | tok 0 | **FAIL** |
+| **Qwen2.5-3B** | `q8_0 / q8_0` | 39.5114 -> 39.5831 | **+0.182%** | $\le +0.5\%$, 256=0 | 0.999967 | 98.93% | None (100%) | **PASS** |
+| **Qwen2.5-3B** | `q8_0 / q4_0` | 39.5114 -> 39.4729 | **-0.097%** | $\le +2.0\%$ | 0.999018 | 94.68% | None (100%) | **PASS** |
+| **Qwen2.5-3B** | `q4_0 / q4_0` | 39.5114 -> 97.3366 | +146.351% | $\le +2.0\%$ | 0.846898 | 50.63% | tok 1 | **FAIL** |
+| **Llama-3.1-8B** | `q8_0 / q8_0` | 36.5056 -> 36.4901 | **-0.042%** | $\le +0.5\%$, 256=0 | 0.999980 | 98.97% | tok 33 | **FAIL** *(greedy)* |
+| **Llama-3.1-8B** | `q8_0 / q4_0` | 36.5056 -> 36.5438 | **+0.105%** | $\le +2.0\%$ | 0.999254 | 96.24% | tok 33 | **PASS** |
+| **Llama-3.1-8B** | `q4_0 / q4_0` | 36.5056 -> 37.2369 | +2.003% | $\le +2.0\%$ | 0.995678 | 91.16% | tok 12 | **FAIL** *(+0.003%)* |
+
+### 8.4 Decode Speed Impact (`tg256`, `10` runs, `n_ctx=4096`, `docs/benchmarks/m2a_c_speed_*.csv`)
+
+| Model | `f16/f16` (CV / Ratio vs `llama`) | `q8_0/q8_0` (CV / Ratio vs `llama -fa on`) | Delta vs `f16` | `q8_0/q4_0` (CV / Ratio vs `llama -fa on`) | Delta vs `f16` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Qwen2.5-0.5B** | 317.98 (0.57% / 44.50%) | 299.91 (1.67% / 45.15%) | -5.68% | 306.61 (0.42% / 47.10%) | -3.58% |
+| **Qwen2.5-3B** | 99.74 (0.71% / 39.42%) | 96.99 (0.91% / 40.24%) | -2.76% | 97.10 (0.41% / 40.50%) | -2.65% |
+| **Llama-3.1-8B** | 49.77 (0.41% / 39.65%) | 48.81 (0.21% / 40.00%) | -1.93% | 49.38 (0.35% / 40.75%) | -0.78% |
+
+
 
 
 

@@ -147,11 +147,15 @@ def _worker_giggle_bench(
     runs: int,
     warmup: int,
     host_embd: bool = False,
+    kv_k: str = "f16",
+    kv_v: str = "f16",
 ) -> None:
     """Isolated worker timing GiggleEngine using exact protocol parity with llama_probe."""
     from engine.python.giggle_engine import GiggleEngine
 
-    engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd)
+    engine = GiggleEngine(
+        model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd, kv_k=kv_k, kv_v=kv_v
+    )
     try:
         prompt = [100 + i * 7 for i in range(prompt_len)]
 
@@ -241,6 +245,8 @@ def _run_giggle_bench_subprocess(
     runs: int,
     warmup: int,
     host_embd: bool = False,
+    kv_k: str = "f16",
+    kv_v: str = "f16",
 ) -> dict[str, Any]:
     cmd = [
         sys.executable,
@@ -260,6 +266,10 @@ def _run_giggle_bench_subprocess(
         str(runs),
         "--warmup",
         str(warmup),
+        "--kv-k",
+        kv_k,
+        "--kv-v",
+        kv_v,
     ]
     if host_embd:
         cmd.append("--host-embd")
@@ -276,6 +286,10 @@ def _run_llama_probe_subprocess(
     runs: int,
     warmup: int,
     flash_attn: str,
+    type_k: str = "f16",
+    type_v: str = "f16",
+    n_batch: int = 2048,
+    n_ubatch: int = 512,
 ) -> dict[str, Any]:
     if not LLAMA_PROBE_BIN.is_file():
         raise FileNotFoundError(f"Missing {LLAMA_PROBE_BIN}")
@@ -290,6 +304,10 @@ def _run_llama_probe_subprocess(
         str(LLAMA_BACKEND_DIR),
         "--n-ctx",
         str(n_ctx),
+        "--n-batch",
+        str(n_batch),
+        "--n-ubatch",
+        str(n_ubatch),
         "--prompt-len",
         str(prompt_len),
         "--gen-len",
@@ -302,6 +320,10 @@ def _run_llama_probe_subprocess(
         str(warmup),
         "--flash-attn",
         flash_attn,
+        "--type-k",
+        type_k,
+        "--type-v",
+        type_v,
     ]
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
@@ -468,6 +490,10 @@ def main() -> None:
     parser.add_argument("--flash-attn", type=str, default="auto", choices=["auto", "on", "off"])
     parser.add_argument("--skip-llama-bench", action="store_true")
     parser.add_argument("--host-embd", action="store_true")
+    parser.add_argument("--kv-k", type=str, default="f16", choices=["f16", "q8_0", "q4_0"])
+    parser.add_argument("--kv-v", type=str, default="f16", choices=["f16", "q8_0", "q4_0"])
+    parser.add_argument("--n-batch", type=int, default=2048)
+    parser.add_argument("--n-ubatch", type=int, default=512)
     parser.add_argument("--output-csv", type=str, default="docs/benchmarks/m1b_comparison.csv")
     parser.add_argument("--output-json", type=str, default="docs/benchmarks/m1b_comparison.json")
     parser.add_argument("--worker-giggle", action="store_true", help=argparse.SUPPRESS)
@@ -485,6 +511,8 @@ def main() -> None:
             args.runs,
             args.warmup,
             host_embd=args.host_embd,
+            kv_k=args.kv_k,
+            kv_v=args.kv_v,
         )
         return
 
@@ -522,6 +550,10 @@ def main() -> None:
             args.runs,
             args.warmup,
             args.flash_attn,
+            type_k=args.kv_k,
+            type_v=args.kv_v,
+            n_batch=args.n_batch,
+            n_ubatch=args.n_ubatch,
         )
         time.sleep(1.0)
 
@@ -535,6 +567,8 @@ def main() -> None:
             args.runs,
             args.warmup,
             host_embd=args.host_embd,
+            kv_k=args.kv_k,
+            kv_v=args.kv_v,
         )
         time.sleep(1.0)
 

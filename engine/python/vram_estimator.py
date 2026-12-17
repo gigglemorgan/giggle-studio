@@ -182,7 +182,8 @@ def estimate_vram(
     kv_v_bytes = int(round(kv_v_bytes_per_token * effective_kv_tokens))
     kv_bytes = kv_k_bytes + kv_v_bytes
 
-    # Current scratch buffers in GiggleModel
+    # Current scratch buffers in GiggleModel (activations + logits + lazy KV page tables)
+    max_pages = (n_ctx + 15) // 16
     pred_scratch_bytes = (
         (
             hidden_size * 2
@@ -193,6 +194,7 @@ def estimate_vram(
         * 2
         + vocab_size * 4
         + 4
+        + max_pages * 16
     )
 
     # Theoretical scratch floor (non-overlapping decode activations + fused norm/lm_head/sampling)

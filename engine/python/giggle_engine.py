@@ -34,6 +34,13 @@ logger = logging.getLogger("giggle_engine")
 ROPE_TYPE_NORM = 0
 ROPE_TYPE_NEOX = 2
 
+KV_TYPE_MAP: dict[str, int] = {
+    "f16": 1,
+    "fp16": 1,
+    "q4_0": 2,
+    "q8_0": 8,
+}
+
 SUPPORTED_ARCHITECTURES = frozenset({"qwen2", "llama"})
 
 # Locate libgiggle_engine.so
@@ -77,6 +84,8 @@ class GiggleConfig(Structure):
         ("quant_type", c_char * 16),
         ("rope_type", c_int32),
         ("rope_freq_scale", c_float),
+        ("kv_type_k", c_int32),
+        ("kv_type_v", c_int32),
     ]
 
     def to_dict(self) -> dict[str, Any]:
@@ -96,6 +105,8 @@ class GiggleConfig(Structure):
             "quant_type": self.quant_type.decode("utf-8"),
             "rope_type": self.rope_type,
             "rope_freq_scale": self.rope_freq_scale,
+            "kv_type_k": self.kv_type_k,
+            "kv_type_v": self.kv_type_v,
         }
 
 
@@ -191,6 +202,9 @@ if _lib is not None:
 
     _lib.giggle_reset_kv_cache.argtypes = [c_void_p]
     _lib.giggle_reset_kv_cache.restype = None
+
+    _lib.giggle_release_kv_cache.argtypes = [c_void_p]
+    _lib.giggle_release_kv_cache.restype = None
 
     _lib.giggle_prefill.argtypes = [
         c_void_p,
@@ -304,6 +318,8 @@ class GiggleEngine:
         max_seq_len: int = 2048,
         limit_layers: int | None = None,
         host_embd: bool = False,
+        kv_k: str = "f16",
+        kv_v: str = "f16",
     ) -> None:
         self._lib = _require_lib()
         self._handle: Any = None
@@ -317,6 +333,12 @@ class GiggleEngine:
         self.precision = precision.lower()
         self.max_seq_len = max_seq_len
         self.host_embd = host_embd
+        self.kv_k = kv_k.strip().lower()
+        self.kv_v = kv_v.strip().lower()
+        if self.kv_k not in KV_TYPE_MAP or self.kv_v not in KV_TYPE_MAP:
+            raise ValueError(
+                f"Unsupported KV type (kv_k={kv_k}, kv_v={kv_v}); choose f16, q8_0, or q4_0"
+            )
 
         reader = gguf.GGUFReader(str(self.model_path))
         arch = str(_get_field(reader, "general.architecture", "qwen2")).lower()
@@ -376,6 +398,8 @@ class GiggleEngine:
         cfg.quant_type = precision.upper().encode("utf-8")[:15]
         cfg.rope_type = rope_type
         cfg.rope_freq_scale = 1.0
+        cfg.kv_type_k = KV_TYPE_MAP[self.kv_k]
+        cfg.kv_type_v = KV_TYPE_MAP[self.kv_v]
 
         self._handle = self._lib.giggle_create_model(ctypes.byref(cfg), max_seq_len)
         if not self._handle:
@@ -589,6 +613,11 @@ class GiggleEngine:
         if not self._handle:
             raise RuntimeError("Model is closed")
         self._lib.giggle_reset_kv_cache(self._handle)
+
+    def release_kv_cache(self) -> None:
+        if not self._handle:
+            raise RuntimeError("Model is closed")
+        self._lib.giggle_release_kv_cache(self._handle)
 
     def prefill(self, tokens: list[int], return_logits: bool = False) -> np.ndarray | None:
         if not self._handle:

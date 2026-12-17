@@ -10,6 +10,7 @@
 extern "C" {
 void launch_rmsnorm_fp16(const half* input, const half* weight, half* output, int batch_size, int hidden_size, float eps, cudaStream_t stream);
 void launch_rope_ex(half* q, half* k, const half* v, half* k_cache, half* v_cache, int pos, int num_q_heads, int num_kv_heads, int head_dim, float freq_base, int rope_type, const float* freq_factors, cudaStream_t stream);
+void launch_rope_paged(half* q, half* k, const half* v, void* const* k_pages, void* const* v_pages, int layer_idx, int pos, int num_q_heads, int num_kv_heads, int head_dim, float freq_base, int rope_type, const float* freq_factors, int kv_type_k, int kv_type_v, cudaStream_t stream);
 void launch_swiglu(const half* gate, const half* up, half* output, int total_elements, cudaStream_t stream);
 
 void launch_gemv_f16(const half* W, const half* x, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
@@ -28,6 +29,7 @@ void launch_gemv_q6_k(const void* W_blocks, const half* x, const half* bias, con
 void launch_gemv_q6_k_f32(const void* W_blocks, const half* x, float* y, int M, int K, cudaStream_t stream);
 
 void launch_decode_attention(const half* q, const half* k_cache, const half* v_cache, half* out, int cur_seq_len, int num_q_heads, int num_kv_heads, int head_dim, int max_ctx, cudaStream_t stream);
+void launch_decode_attention_paged(const half* q, void* const* k_pages, void* const* v_pages, half* out, int layer_idx, int cur_seq_len, int num_q_heads, int num_kv_heads, int head_dim, int kv_type_k, int kv_type_v, cudaStream_t stream);
 int launch_greedy_sample(const float* d_logits, int* d_out_token, int vocab_size, cudaStream_t stream);
 void launch_embed_row_dequant(const void* W_embd, int32_t tensor_type, int32_t token_id, half* out, int hidden_size, cudaStream_t stream);
 }
@@ -66,9 +68,16 @@ struct GiggleModel {
     giggle_config_t config;
     cudaStream_t stream = nullptr;
 
-    // Up-front unified scratch buffer and KV cache
-    half* d_kv_k = nullptr;
-    half* d_kv_v = nullptr;
+    // Lazy paged KV cache (page tables + on-demand physical slabs)
+    void** d_k_pages = nullptr;
+    void** d_v_pages = nullptr;
+    std::vector<void*> h_k_pages;
+    std::vector<void*> h_v_pages;
+    int32_t kv_max_pages = 0;
+    int32_t kv_allocated_pages = 0;
+    int32_t kv_used_tokens = 0;
+    size_t kv_k_page_bytes = 0;
+    size_t kv_v_page_bytes = 0;
 
     // Activations
     half* d_act_x = nullptr;
@@ -134,6 +143,87 @@ static void pool_free_all(GiggleModel* model) {
         model->alloc_counts[i] = 0;
     }
     model->total_vram = 0;
+}
+
+static void pool_free_tag(GiggleModel* model, giggle_vram_tag_t tag) {
+    if (!model) return;
+    std::vector<PoolAllocation> kept;
+    kept.reserve(model->pool_allocs.size());
+    size_t new_total = 0;
+    for (const auto& alloc : model->pool_allocs) {
+        if (alloc.tag == tag) {
+            if (alloc.ptr) {
+                cudaFree(alloc.ptr);
+            }
+        } else {
+            kept.push_back(alloc);
+            new_total += alloc.bytes;
+        }
+    }
+    model->pool_allocs.swap(kept);
+    model->tag_bytes[(int)tag] = 0;
+    model->alloc_counts[(int)tag] = 0;
+    model->total_vram = new_total;
+}
+
+static size_t kv_vec_bytes_host(int32_t kv_type, int32_t head_dim) {
+    if (kv_type == GIGGLE_KV_TYPE_Q8_0) {
+        return (size_t)head_dim + (size_t)(head_dim / 32) * sizeof(half);
+    }
+    if (kv_type == GIGGLE_KV_TYPE_Q4_0) {
+        return (size_t)(head_dim / 2) + (size_t)(head_dim / 32) * sizeof(half);
+    }
+    return (size_t)head_dim * sizeof(half);
+}
+
+static bool ensure_kv_pages_for_pos(GiggleModel* model, int32_t pos) {
+    if (!model || pos < 0 || pos >= model->config.max_seq_len) {
+        return false;
+    }
+    if (model->config.num_hidden_layers <= 0 || model->kv_k_page_bytes == 0 || model->kv_v_page_bytes == 0) {
+        return true;
+    }
+    int32_t needed_pages = (pos / GIGGLE_KV_BLOCK_TOKENS) + 1;
+    if (needed_pages <= model->kv_allocated_pages) {
+        return true;
+    }
+
+    int32_t start_page = model->kv_allocated_pages;
+    while (model->kv_allocated_pages < needed_pages) {
+        int32_t rem = model->kv_max_pages - model->kv_allocated_pages;
+        if (rem <= 0) return false;
+        // 4 pages (64 tokens) per slab up to 256 tokens, then 16 pages (256 tokens) per slab
+        int32_t step = (model->kv_allocated_pages < 16) ? 4 : 16;
+        int32_t slab_pages = (rem < step) ? rem : step;
+
+        void* k_slab = pool_alloc(model, GIGGLE_VRAM_TAG_KV, (size_t)slab_pages * model->kv_k_page_bytes);
+        void* v_slab = pool_alloc(model, GIGGLE_VRAM_TAG_KV, (size_t)slab_pages * model->kv_v_page_bytes);
+        if (!k_slab || !v_slab) return false;
+
+        for (int32_t j = 0; j < slab_pages; ++j) {
+            int32_t pid = model->kv_allocated_pages + j;
+            model->h_k_pages[pid] = (uint8_t*)k_slab + (size_t)j * model->kv_k_page_bytes;
+            model->h_v_pages[pid] = (uint8_t*)v_slab + (size_t)j * model->kv_v_page_bytes;
+        }
+        model->kv_allocated_pages += slab_pages;
+    }
+
+    int32_t added = model->kv_allocated_pages - start_page;
+    CUDA_CHECK(cudaMemcpyAsync(
+        model->d_k_pages + start_page,
+        model->h_k_pages.data() + start_page,
+        (size_t)added * sizeof(void*),
+        cudaMemcpyHostToDevice,
+        model->stream
+    ));
+    CUDA_CHECK(cudaMemcpyAsync(
+        model->d_v_pages + start_page,
+        model->h_v_pages.data() + start_page,
+        (size_t)added * sizeof(void*),
+        cudaMemcpyHostToDevice,
+        model->stream
+    ));
+    return true;
 }
 
 static void dispatch_gemv(
@@ -213,12 +303,27 @@ giggle_model_handle_t giggle_create_model(
     int head_dim = model->config.head_dim;
     int layers = model->config.num_hidden_layers;
 
-    // 1. Allocate KV cache
-    size_t kv_size = (size_t)layers * max_ctx * num_kv_heads * head_dim * sizeof(half);
-    model->d_kv_k = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_KV, kv_size);
-    model->d_kv_v = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_KV, kv_size);
-    CUDA_CHECK(cudaMemsetAsync(model->d_kv_k, 0, kv_size, model->stream));
-    CUDA_CHECK(cudaMemsetAsync(model->d_kv_v, 0, kv_size, model->stream));
+    if (model->config.kv_type_k == 0) model->config.kv_type_k = GIGGLE_KV_TYPE_F16;
+    if (model->config.kv_type_v == 0) model->config.kv_type_v = GIGGLE_KV_TYPE_F16;
+
+    // 1. Lazy paged KV setup (0 KV slabs allocated at load; page table only)
+    model->kv_k_page_bytes = (size_t)layers * num_kv_heads * GIGGLE_KV_BLOCK_TOKENS *
+        kv_vec_bytes_host(model->config.kv_type_k, head_dim);
+    model->kv_v_page_bytes = (size_t)layers * num_kv_heads * GIGGLE_KV_BLOCK_TOKENS *
+        kv_vec_bytes_host(model->config.kv_type_v, head_dim);
+    model->kv_max_pages = (max_ctx + GIGGLE_KV_BLOCK_TOKENS - 1) / GIGGLE_KV_BLOCK_TOKENS;
+    model->kv_allocated_pages = 0;
+    model->kv_used_tokens = 0;
+    model->h_k_pages.assign((size_t)model->kv_max_pages, nullptr);
+    model->h_v_pages.assign((size_t)model->kv_max_pages, nullptr);
+    model->d_k_pages = (void**)pool_alloc(
+        model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)model->kv_max_pages * sizeof(void*)
+    );
+    model->d_v_pages = (void**)pool_alloc(
+        model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)model->kv_max_pages * sizeof(void*)
+    );
+    CUDA_CHECK(cudaMemsetAsync(model->d_k_pages, 0, (size_t)model->kv_max_pages * sizeof(void*), model->stream));
+    CUDA_CHECK(cudaMemsetAsync(model->d_v_pages, 0, (size_t)model->kv_max_pages * sizeof(void*), model->stream));
 
     // 2. Allocate Activation / Scratch Buffers (reused across all layers)
     model->d_act_x = (half*)pool_alloc(model, GIGGLE_VRAM_TAG_SCRATCH, (size_t)hidden * sizeof(half));
@@ -501,11 +606,25 @@ bool giggle_finalize_model(giggle_model_handle_t handle) {
 void giggle_reset_kv_cache(giggle_model_handle_t handle) {
     if (!handle) return;
     auto* model = (GiggleModel*)handle;
-    size_t kv_size = (size_t)model->config.num_hidden_layers * model->config.max_seq_len *
-                     model->config.num_key_value_heads * model->config.head_dim * sizeof(half);
-    CUDA_CHECK(cudaMemsetAsync(model->d_kv_k, 0, kv_size, model->stream));
-    CUDA_CHECK(cudaMemsetAsync(model->d_kv_v, 0, kv_size, model->stream));
-    CUDA_CHECK(cudaStreamSynchronize(model->stream));
+    model->kv_used_tokens = 0;
+}
+
+void giggle_release_kv_cache(giggle_model_handle_t handle) {
+    if (!handle) return;
+    auto* model = (GiggleModel*)handle;
+    if (model->stream) {
+        cudaStreamSynchronize(model->stream);
+    }
+    pool_free_tag(model, GIGGLE_VRAM_TAG_KV);
+    std::fill(model->h_k_pages.begin(), model->h_k_pages.end(), nullptr);
+    std::fill(model->h_v_pages.begin(), model->h_v_pages.end(), nullptr);
+    if (model->d_k_pages && model->kv_max_pages > 0) {
+        CUDA_CHECK(cudaMemsetAsync(model->d_k_pages, 0, (size_t)model->kv_max_pages * sizeof(void*), model->stream));
+        CUDA_CHECK(cudaMemsetAsync(model->d_v_pages, 0, (size_t)model->kv_max_pages * sizeof(void*), model->stream));
+        CUDA_CHECK(cudaStreamSynchronize(model->stream));
+    }
+    model->kv_allocated_pages = 0;
+    model->kv_used_tokens = 0;
 }
 
 void giggle_free_model(giggle_model_handle_t handle) {
@@ -617,14 +736,23 @@ int32_t giggle_decode_step(
 
     int hidden = model->config.hidden_size;
     int inter = model->config.intermediate_size;
-    int max_ctx = model->config.max_seq_len;
     int num_q_heads = model->config.num_attention_heads;
     int num_kv_heads = model->config.num_key_value_heads;
     int head_dim = model->config.head_dim;
     float eps = model->config.rms_norm_eps;
     float rope_base = model->config.rope_freq_base;
     int rope_type = model->config.rope_type;
+    int kv_type_k = model->config.kv_type_k;
+    int kv_type_v = model->config.kv_type_v;
     cudaStream_t st = model->stream;
+
+    if (!ensure_kv_pages_for_pos(model, pos)) {
+        fprintf(stderr, "[giggle-engine] KV position %d exceeds max_seq_len=%d\n", pos, model->config.max_seq_len);
+        return 0;
+    }
+    if (pos + 1 > model->kv_used_tokens) {
+        model->kv_used_tokens = pos + 1;
+    }
 
     // 1. Embedding lookup: x_0 = dequant(token_embd[token_id])
     if (token_id < 0 || token_id >= model->config.vocab_size) {
@@ -676,16 +804,14 @@ int32_t giggle_decode_step(
         dispatch_gemv(layer.k_weight, model->d_act_norm, layer.d_k_bias, nullptr, model->d_act_k, st);
         dispatch_gemv(layer.v_weight, model->d_act_norm, layer.d_v_bias, nullptr, model->d_act_v, st);
 
-        // 2c. RoPE + write K and V into KV cache
-        half* layer_k_cache = model->d_kv_k + (size_t)l * max_ctx * num_kv_heads * head_dim;
-        half* layer_v_cache = model->d_kv_v + (size_t)l * max_ctx * num_kv_heads * head_dim;
-
-        launch_rope_ex(
+        // 2c. RoPE + write K and V into lazy paged KV cache
+        launch_rope_paged(
             model->d_act_q,
             model->d_act_k,
             model->d_act_v,
-            layer_k_cache,
-            layer_v_cache,
+            model->d_k_pages,
+            model->d_v_pages,
+            l,
             pos,
             num_q_heads,
             num_kv_heads,
@@ -693,20 +819,24 @@ int32_t giggle_decode_step(
             rope_base,
             rope_type,
             model->d_rope_freqs,
+            kv_type_k,
+            kv_type_v,
             st
         );
 
-        // 2d. Decode Attention (GQA)
-        launch_decode_attention(
+        // 2d. Decode Attention (GQA, online softmax + fused KV dequant)
+        launch_decode_attention_paged(
             model->d_act_q,
-            layer_k_cache,
-            layer_v_cache,
+            model->d_k_pages,
+            model->d_v_pages,
             model->d_act_attn_out,
+            l,
             pos + 1,
             num_q_heads,
             num_kv_heads,
             head_dim,
-            max_ctx,
+            kv_type_k,
+            kv_type_v,
             st
         );
 

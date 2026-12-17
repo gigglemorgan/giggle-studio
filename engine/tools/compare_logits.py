@@ -612,7 +612,8 @@ def _run_engine_pass(
 
         precision = "f16" if args.quant_type.upper() == "F16" else "native"
         print(
-            f"[PASS 1/2] Initializing GiggleEngine ({args.model}, precision={precision}, host_embd={args.host_embd})..."
+            f"[PASS 1/2] Initializing GiggleEngine ({args.model}, precision={precision}, "
+            f"host_embd={args.host_embd}, kv_k={args.kv_k}, kv_v={args.kv_v})..."
         )
         engine = GiggleEngine(
             args.model,
@@ -620,6 +621,8 @@ def _run_engine_pass(
             max_seq_len=n_ctx,
             limit_layers=args.limit_layers,
             host_embd=args.host_embd,
+            kv_k=args.kv_k,
+            kv_v=args.kv_v,
         )
         try:
             vocab_size = int(engine.config["vocab_size"])
@@ -993,6 +996,20 @@ def main() -> None:
         help="Keep untied token_embd.weight in host mmap memory instead of GPU VRAM",
     )
     parser.add_argument(
+        "--kv-k",
+        type=str,
+        default="f16",
+        choices=["f16", "q8_0", "q4_0"],
+        help="Key cache type for giggle-engine (default: f16)",
+    )
+    parser.add_argument(
+        "--kv-v",
+        type=str,
+        default="f16",
+        choices=["f16", "q8_0", "q4_0"],
+        help="Value cache type for giggle-engine (default: f16)",
+    )
+    parser.add_argument(
         "--quant-type",
         type=str,
         default="Q4_K_M",
@@ -1143,6 +1160,7 @@ def main() -> None:
                 sub_cmd.extend(["--limit-layers", str(args.limit_layers)])
             if args.host_embd:
                 sub_cmd.append("--host-embd")
+            sub_cmd.extend(["--kv-k", args.kv_k, "--kv-v", args.kv_v])
             if args.skip_generation:
                 sub_cmd.append("--skip-generation")
             subprocess.run(sub_cmd, check=True)

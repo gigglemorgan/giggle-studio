@@ -14,6 +14,12 @@ extern "C" {
 #define GIGGLE_ROPE_TYPE_NORM 0
 #define GIGGLE_ROPE_TYPE_NEOX 2
 
+// KV cache element types (matching GGML tensor type IDs)
+#define GIGGLE_KV_TYPE_F16 1
+#define GIGGLE_KV_TYPE_Q4_0 2
+#define GIGGLE_KV_TYPE_Q8_0 8
+#define GIGGLE_KV_BLOCK_TOKENS 16
+
 typedef struct {
     char architecture[32];
     int32_t hidden_size;
@@ -30,6 +36,8 @@ typedef struct {
     char quant_type[16]; // "F16", "Q8_0", "Q4_K_M", "NATIVE"
     int32_t rope_type;   // GIGGLE_ROPE_TYPE_NORM (0) or GIGGLE_ROPE_TYPE_NEOX (2)
     float rope_freq_scale;
+    int32_t kv_type_k;   // GIGGLE_KV_TYPE_F16 (1), Q8_0 (8), Q4_0 (2); 0 defaults to F16
+    int32_t kv_type_v;   // GIGGLE_KV_TYPE_F16 (1), Q8_0 (8), Q4_0 (2); 0 defaults to F16
 } giggle_config_t;
 
 typedef void* giggle_model_handle_t;
@@ -86,9 +94,14 @@ void giggle_free_model(giggle_model_handle_t handle);
 bool giggle_get_config(giggle_model_handle_t handle, giggle_config_t* out_config);
 
 /**
- * Reset KV cache to position 0.
+ * Reset KV cache to position 0 (keeps allocated KV pages for fast reuse).
  */
 void giggle_reset_kv_cache(giggle_model_handle_t handle);
+
+/**
+ * Reset KV cache to position 0 and release all lazily allocated KV slabs back to CUDA.
+ */
+void giggle_release_kv_cache(giggle_model_handle_t handle);
 
 /**
  * Prefill pass: evaluates prompt tokens and populates KV cache.

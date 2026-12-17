@@ -1,0 +1,13 @@
+timestamp,model_name,backend,n_ctx,host_embd,tokens,smi_proc_mb,cuda_delta_mb,pool_mb,kv_mb,scratch_mb,vs_llamacpp_proc_pct,vs_llamacpp_cuda_pct
+2026-12-17 09:02:50,qwen2.5-0.5b-instruct-q4_k_m.gguf,giggle-engine,4096,True,0,622.0,460.0,374.19,0.0,0.62,,
+2026-12-17 09:02:50,qwen2.5-0.5b-instruct-q4_k_m.gguf,giggle-engine,4096,True,256,622.0,460.0,377.19,3.0,0.62,,
+2026-12-17 09:02:50,qwen2.5-0.5b-instruct-q4_k_m.gguf,giggle-engine,4096,True,1024,634.0,472.0,386.19,12.0,0.62,,
+2026-12-17 09:02:50,qwen2.5-0.5b-instruct-q4_k_m.gguf,giggle-engine,4096,True,4096,682.0,520.0,422.19,48.0,0.62,,
+2026-12-17 09:02:50,qwen2.5-3b-instruct-q4_k_m.gguf,giggle-engine,4096,True,0,2304.0,2140.5,1835.02,0.0,0.66,,
+2026-12-17 09:02:50,qwen2.5-3b-instruct-q4_k_m.gguf,giggle-engine,4096,True,256,2320.0,2156.5,1844.02,9.0,0.66,,
+2026-12-17 09:02:50,qwen2.5-3b-instruct-q4_k_m.gguf,giggle-engine,4096,True,1024,2356.0,2192.5,1871.02,36.0,0.66,,
+2026-12-17 09:02:50,qwen2.5-3b-instruct-q4_k_m.gguf,giggle-engine,4096,True,4096,2500.0,2338.69,1979.02,144.0,0.66,,
+2026-12-17 09:02:50,Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,giggle-engine,4096,True,0,4768.0,4606.0,4403.6,0.0,0.61,,
+2026-12-17 09:02:50,Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,giggle-engine,4096,True,256,4800.0,4638.0,4435.6,32.0,0.61,,
+2026-12-17 09:02:50,Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,giggle-engine,4096,True,1024,4896.0,4735.12,4531.6,128.0,0.61,,
+2026-12-17 09:02:50,Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,giggle-engine,4096,True,4096,5280.0,5118.0,4915.6,512.0,0.61,,

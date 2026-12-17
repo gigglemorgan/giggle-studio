@@ -97,3 +97,15 @@ This document records the foundational architectural, security, and licensing de
 - **Decision:**
   - Fix V1 as: (a) steady state after load and after 256 generated tokens with lazy KV $\le 90\%$ of `llama.cpp` default; (b) full 4096-token context with `f16` KV $\le 100\%$ (parity or better).
   - Keep `host_embd` configurable (`host_embd=True` enabled for untied models in low-VRAM profiles and when comparing against `llama.cpp`'s CPU-input-embedding default; tied GGUFs without `output.weight` automatically keep `token_embd.weight` quantized in VRAM and alias `output_weight`).
+
+---
+
+## ADR-009: Lazy Paged KV Cache & Rademacher-FWHT Rotation for Quantized KV (M2a.c)
+- **Status:** Accepted
+- **Context:**
+  `Qwen2.5-0.5B-Instruct` exhibits extreme static key-bias outliers (`blk.8.attn_k.bias max_abs=214.0`, `blk.1.attn_k.bias max_abs=147.0`). Without rotation, per-32-element symmetric `q8_0` KV quantization loses `+3.995%` perplexity (`cos=0.9815`) on `0.5B` (and `+1.85%` in `llama.cpp` when `LLAMA_ATTN_ROT_DISABLE=1`). `llama.cpp` (`src/llama-kv-cache.cpp:311-335`) mitigates this by rotating quantized K/V vectors with orthogonal Hadamard transforms.
+- **Decision:**
+  - Implement our own CUDA lazy paged KV cache (`GIGGLE_KV_BLOCK_TOKENS=16`, adaptive slabs of `4` pages up to 256 tokens and `16` pages beyond, indexed via `d_k_pages`/`d_v_pages` device page tables for prefix-cache compatibility).
+  - Use online softmax over fixed 16-token pages in `decode_attention_paged_kernel` (`O(1)` ~1.1 KB shared memory, independent of `n_ctx` up to `32768+` and compatible with Turing 48 KB shared memory).
+  - For quantized `q8_0`/`q4_0` K or V (`head_dim` power of 2 $\le 256$), apply an in-place Rademacher sign flip + Fast Walsh-Hadamard Transform (`fwht_rademacher_shared`) in shared memory inside `rope_paged_kernel` on write (and on `Q` for K; inverse `inv_fwht_rademacher_shared` on `out` for V). Because $(Q D H)(K D H)^T = Q K^T$, K requires zero inverse rotation during attention.
+  - Record derived concept (Hadamard KV rotation from `llama.cpp` `attn_rot_k/v`) here; all CUDA implementation is written from scratch.

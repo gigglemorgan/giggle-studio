@@ -1,0 +1,10 @@
+model_name,kv_k,kv_v,tokens_count,gen_tokens,ppl_f16,ppl_quant,ppl_delta_pct,ppl_gate_max_pct,cosine_sim,top1_pct,mean_kl,greedy_256_first_div,require_greedy_256,passed
+qwen2.5-0.5b-instruct-q4_k_m.gguf,q8_0,q8_0,2048,256,79.2548,80.2138,1.21,0.5,0.997167,91.31,0.019159,9,True,False
+qwen2.5-0.5b-instruct-q4_k_m.gguf,q8_0,q4_0,2048,256,79.2548,80.6408,1.7488,2.0,0.995716,88.82,0.026834,9,False,True
+qwen2.5-0.5b-instruct-q4_k_m.gguf,q4_0,q4_0,2048,256,79.2548,643.1514,711.4987,2.0,0.698628,29.98,2.196869,0,False,False
+qwen2.5-3b-instruct-q4_k_m.gguf,q8_0,q8_0,2048,256,39.5114,39.5831,0.1816,0.5,0.999967,98.93,0.000223,,True,True
+qwen2.5-3b-instruct-q4_k_m.gguf,q8_0,q4_0,2048,256,39.5114,39.4729,-0.0975,2.0,0.999018,94.68,0.00607,,False,True
+qwen2.5-3b-instruct-q4_k_m.gguf,q4_0,q4_0,2048,256,39.5114,97.3366,146.3506,2.0,0.846898,50.63,1.036984,1,False,False
+Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,q8_0,q8_0,2048,256,36.5056,36.4901,-0.0423,0.5,0.99998,98.97,0.000112,33,True,False
+Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,q8_0,q4_0,2048,256,36.5056,36.5438,0.1047,2.0,0.999254,96.24,0.002903,33,False,True
+Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf,q4_0,q4_0,2048,256,36.5056,37.2369,2.0033,2.0,0.995678,91.16,0.021222,12,False,False
