@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "status": "passed",
+  "nvcc_toolkit": "CUDA 13.5 (/opt/cuda/bin/nvcc)",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 5070",
+    "compute_capability": "sm_120",
+    "cuda_driver_version": "13.5",
+    "cuda_runtime_version": "13.5",
+    "multi_processor_count": 48,
+    "total_vram_mb": 11831.38,
+    "free_vram_mb": 10816.75
+  },
+  "dispatch": {
+    "active_path": "sm120",
+    "active_path_cc": 120,
+    "force_path_env": "native",
+    "verification_tier": "hardware",
+    "emulated": false,
+    "shared_mem_per_block_bytes": 49152,
+    "shared_mem_optin_bytes": 101376,
+    "features": {
+      "cp_async": true,
+      "native_bf16": true,
+      "dp4a": true,
+      "fp8_tc": true,
+      "fp4_tc": true
+    }
+  },
+  "kernel_parity": [
+    {
+      "name": "rmsnorm_fp16",
+      "max_abs_diff": 0.001953,
+      "passed": true
+    },
+    {
+      "name": "swiglu_fp16",
+      "max_abs_diff": 0.003906,
+      "passed": true
+    },
+    {
+      "name": "gemv_f16",
+      "cosine_sim": 1.0,
+      "embd_max_abs_diff": 0.0,
+      "passed": true
+    },
+    {
+      "name": "gemv_q5_0",
+      "cosine_sim": 1.0,
+      "embd_max_abs_diff": 0.000183,
+      "passed": true
+    },
+    {
+      "name": "gemv_q8_0",
+      "cosine_sim": 1.0,
+      "embd_max_abs_diff": 0.000237,
+      "passed": true
+    },
+    {
+      "name": "gemv_q4_k",
+      "cosine_sim": 1.0,
+      "embd_max_abs_diff": 0.005722,
+      "passed": true
+    },
+    {
+      "name": "gemv_q6_k",
+      "cosine_sim": 1.0,
+      "embd_max_abs_diff": 0.001953,
+      "passed": true
+    },
+    {
+      "name": "lm_head_argmax_q4_k",
+      "expected_token": 20,
+      "got_token": 20,
+      "passed": true
+    }
+  ],
+  "short_benchmark": {
+    "status": "passed",
+    "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "gen_tokens": 64,
+    "runs": 3,
+    "median_tps": 343.55,
+    "cv_percent": 0.26,
+    "pool_mb": 375.09
+  }
+}

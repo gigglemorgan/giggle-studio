@@ -1,7 +1,7 @@
 # Giggle Studio - Project Progress & Verification Log
 
-**NEXT STEP: D - M2h portability foundation (arch traits, runtime dispatch, GIGGLE_CUDA_ARCHS, GIGGLE_FORCE_PATH, giggle-engine selftest, docs/GPU_COMPAT.md, issue template)**
-**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Steps A, B, and C (M2a.d/e/f) completed with V1(a)/V1(b)/V2/V3 all passing; starting Step D (M2h).
+**NEXT STEP: E - M2b decode speed (D2D peak bandwidth microbenchmark, per-kernel GB/s table across 0.5B/3B/8B, iterative Q4_K/Q6_K GEMV + fusion optimization)**
+**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Steps A, B, C, and D (M2h) completed; starting Step E (M2b decode speed).
 **Autonomous Mode:** Turbo Mode (Unattended 7h session).
 
 ---
@@ -503,6 +503,17 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
   - **V3 `<=+3%` vs floor ALL PASS:** `proc_vs_floor` = `+0.06% – +0.44%` across all runs.
   - **Decode Speed (`tg256`, 10 runs, CV `0.22%–1.83%`):** `4K default` `319.37 (45.28%) / 97.97 (38.98%) / 49.23 (39.36%)`; `4K low-VRAM q8/q4` `303.90 (47.11%) / 97.48 (40.72%) / 48.57 (40.37%)`; `32K default` `313.13 (43.59%) / 98.28 (38.69%) / 49.15 (39.50%)`; `32K low-VRAM q8/q4` `301.82 (47.04%) / 97.63 (41.28%) / 48.74 (40.62%)`.
 - **Step C (M2a.d/e/f) COMPLETE.**
+
+### D. Milestone M2h: Portability Foundation
+- **Arch Traits & Runtime Dispatch (`engine/include/giggle_arch.cuh`, `engine/src/giggle_engine.cu`, `engine/kernels/gemv_q{4,6}_k.cu`):**
+  - `GiggleArchTraits<Arch>` parameterizes shared-memory caps (`48 KB` baseline), `cp_async`, `native_bf16`, `dp4a`, `fp8_tc`, `fp4_tc`, and GEMV threads/block; `giggle_get_runtime_arch_info` rejects `cc < 75` and dispatches `GIGGLE_FORCE_PATH=sm75|sm80|sm89|sm120`.
+- **CMake & Multi-Arch Fatbin Verification (`engine/CMakeLists.txt`, `cuobjdump`):**
+  - Added `GIGGLE_CUDA_ARCHS` (dev default `"120"`) and `GIGGLE_CUDA_PTX_LOWEST=ON`.
+  - Sequential memguard all-arch build (`"75;80;86;89;90;100;120"`, `peak_tree_rss=0.31 GiB`) verified 7 SASS cubins (`sm_75`–`sm_120`, 0 unsupported instructions) + `sm_75` PTX across all 13 TUs, with `+0 MiB` VRAM overhead (`538 MiB` loaded `0.5B` vs `538 MiB` single-arch under `LAZY` & `EAGER`).
+- **Selftest, Doctor, Compatibility Matrix & Template:**
+  - `giggle-engine selftest --json` passes native `sm120` (`343.55 tok/s, CV=0.26%`) and emulated `sm75` (`346.13 tok/s`), `sm80` (`345.42 tok/s`), `sm89` (`346.19 tok/s`), `sm120` (`345.05 tok/s`) (`docs/benchmarks/m2h_selftest_rtx5070.json`; `engine/tests/test_portability.py` `6/6 passed`).
+  - Enhanced `scripts/doctor.py` with driver & compute capability verification (`Driver 620.85.02`, `CUDA 13.5`, `sm_120`); added `docs/GPU_COMPAT.md`, `docs/INSTALL.md`, and `.github/ISSUE_TEMPLATE/gpu_compatibility_report.yml`.
+- **Step D (M2h) COMPLETE.**
 
 
 

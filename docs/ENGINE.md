@@ -390,6 +390,18 @@ Measured `smi_proc` MiB (`ratio vs llama.cpp default`):
 | `32768` | Low-VRAM (`q8/q4`, `-fa on`, `-b 128`) | **3B** | 97.63 tok/s (0.47%) | 236.51 tok/s | **41.28%** | 86.39 tok/s | **36.56%** |
 | `32768` | Low-VRAM (`q8/q4`, `-fa on`, `-b 128`) | **8B** | 48.74 tok/s (0.65%) | 120.00 tok/s | **40.62%** | 43.67 tok/s | **36.22%** |
 
+---
+
+## 10. Milestone M2h: Portability Foundation & Runtime Architecture Dispatch
+- **Architecture Traits & Dispatch (`engine/include/giggle_arch.cuh`, `engine/src/giggle_engine.cu`, `engine/kernels/gemv_q{4,6}_k.cu`):**
+  - `GiggleArchTraits<Arch>` parameterizes shared-memory caps (`48 KB` baseline, `64 KB` Turing opt-in, `101–232 KB` Ampere+), `has_cp_async`, `has_native_bf16`, `has_dp4a`, `has_fp8_tc`, `has_fp4_tc`, and GEMV warps/block (`128` threads/block on Turing `sm_75`, `256` on `sm_80+`).
+  - `giggle_get_runtime_arch_info` enforces minimum compute capability `>= sm_75`, exposes driver/runtime/device/feature telemetry, and supports `GIGGLE_FORCE_PATH=sm75|sm80|sm89|sm120` emulation on newer silicon.
+- **CMake Multi-Arch Support (`engine/CMakeLists.txt`):**
+  - Added `GIGGLE_CUDA_ARCHS` (dev default `"120"` native to keep builds lightweight on 16 GB RAM hosts) and `GIGGLE_CUDA_PTX_LOWEST` (`ON`), compiling `-real` cubins for every listed arch plus `-virtual` PTX only for the lowest arch.
+  - Sequential memguard all-arch build (`"75;80;86;89;90;100;120"`) succeeded (`peak_tree_rss=0.31 GiB`); `cuobjdump` verified 7 embedded ELF cubins (`sm_75`–`sm_120`, zero `LDGSTS`/`WGMMA` on Turing) and `sm_75` PTX across all 13 TUs, with **+0 MiB VRAM overhead** (`538 MiB` loaded `0.5B` under both `LAZY` and `EAGER`, identical to single-arch `120`).
+- **Diagnostics, Selftest & Docs (`engine/python/selftest.py`, `engine/python/cli.py`, `backend/app/api/system.py`):**
+  - Added `giggle-engine selftest [--json]` (8 kernel/quant micro-parity checks + optional 64-tok decode bench, `docs/benchmarks/m2h_selftest_rtx5070.json`), enhanced `scripts/doctor.py` with driver/capability reporting, wrote `docs/GPU_COMPAT.md` & `docs/INSTALL.md`, and added `.github/ISSUE_TEMPLATE/gpu_compatibility_report.yml`. `engine/tests/test_portability.py`: `6/6 passed`.
+
 
 
 

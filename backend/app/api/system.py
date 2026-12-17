@@ -103,13 +103,70 @@ async def run_doctor_diagnostics() -> dict[str, Any]:
     checks.append(
         {
             "name": "CUDA Toolkit (NVCC)",
-            "target": "nvcc >= 12.8 (Blackwell sm_120)",
+            "target": "nvcc >= 12.8 (Turing sm_75 .. Blackwell sm_120)",
             "measured": nvcc_version_str,
             "status": "pass" if nvcc_ok else "fail",
             "fix": None
             if nvcc_ok
             else "Giggle Engine için CUDA Toolkit >= 12.8 gereklidir (RTX 5070 Blackwell sm_120 mimarisi). "
             "CUDA_HOME ortam değişkenini ayarlayın (örn. CUDA_HOME=/opt/cuda veya /usr/local/cuda) veya CUDA Toolkit 12.8+ kurun.",
+        }
+    )
+
+    # 3a. NVIDIA Driver & Detected GPU Compute Capability
+    gpu_summary = "GPU algılanamadı"
+    gpu_status = "warn"
+    gpu_fix: str | None = (
+        "NVIDIA sürücüsünün kurulu olduğundan emin olun (CUDA 13.x >= 580, CUDA 12.8 >= 570; minimum sm_75 Turing)."
+    )
+    smi_bin = shutil.which("nvidia-smi")
+    if smi_bin:
+        try:
+            smi_out = subprocess.check_output(
+                [
+                    smi_bin,
+                    "--query-gpu=name,driver_version,compute_cap,memory.total",
+                    "--format=csv,noheader",
+                ],
+                text=True,
+                timeout=5,
+            ).strip()
+            if smi_out:
+                first = smi_out.splitlines()[0].split(",")
+                gpu_name = first[0].strip() if len(first) > 0 else "Unknown"
+                drv_str = first[1].strip() if len(first) > 1 else "0.0"
+                cc_str = first[2].strip() if len(first) > 2 else "0.0"
+                mem_str = first[3].strip() if len(first) > 3 else "?"
+                drv_major = int(drv_str.split(".")[0]) if drv_str and drv_str.split(".")[0].isdigit() else 0
+                cc_parts = cc_str.split(".")
+                cc_num = (
+                    int(cc_parts[0]) * 10 + int(cc_parts[1])
+                    if len(cc_parts) >= 2 and cc_parts[0].isdigit() and cc_parts[1].isdigit()
+                    else 0
+                )
+                min_drv = 580 if nvcc_version_tuple[0] >= 13 else 570
+                drv_ok = drv_major >= min_drv
+                cc_ok = cc_num >= 75
+                gpu_summary = f"{gpu_name} | Sürücü: {drv_str} | Compute Capability: sm_{cc_num} ({mem_str})"
+                if drv_ok and cc_ok:
+                    gpu_status = "pass"
+                    gpu_fix = None
+                elif not cc_ok:
+                    gpu_status = "fail"
+                    gpu_fix = f"Algılanan sm_{cc_num} < minimum sm_75 (Turing ve üzeri gerekir)."
+                else:
+                    gpu_status = "warn"
+                    gpu_fix = f"CUDA {nvcc_version_tuple[0]}.{nvcc_version_tuple[1]} için sürücü >= {min_drv} önerilir (mevcut: {drv_str})."
+        except Exception as exc:
+            gpu_summary = f"nvidia-smi sorgu hatası: {exc}"
+
+    checks.append(
+        {
+            "name": "NVIDIA GPU Sürücüsü & Compute Capability",
+            "target": "sm_75+ ve uyumlu sürücü (CUDA 13.x >= 580, 12.8 >= 570)",
+            "measured": gpu_summary,
+            "status": gpu_status,
+            "fix": gpu_fix,
         }
     )
 

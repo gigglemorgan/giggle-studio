@@ -1,5 +1,6 @@
 #include "giggle_engine.h"
 #include "giggle_cuda_common.cuh"
+#include "giggle_arch.cuh"
 #include <vector>
 #include <string>
 #include <cstring>
@@ -304,6 +305,16 @@ static void dispatch_gemv_f32(
     }
 }
 
+template <int Arch>
+static void fill_arch_trait_flags(giggle_runtime_arch_info_t* out) {
+    out->has_cp_async = GiggleArchTraits<Arch>::has_cp_async;
+    out->has_native_bf16 = GiggleArchTraits<Arch>::has_native_bf16;
+    out->has_dp4a = GiggleArchTraits<Arch>::has_dp4a;
+    out->has_fp8_tc = GiggleArchTraits<Arch>::has_fp8_tc;
+    out->has_fp4_tc = GiggleArchTraits<Arch>::has_fp4_tc;
+    out->shared_mem_per_block = GiggleArchTraits<Arch>::default_shared_mem_bytes;
+}
+
 extern "C" {
 
 giggle_model_handle_t giggle_create_model(
@@ -311,6 +322,18 @@ giggle_model_handle_t giggle_create_model(
     int32_t max_seq_len
 ) {
     if (!config) return nullptr;
+
+    giggle_runtime_arch_info_t arch_info{};
+    if (!giggle_get_runtime_arch_info(&arch_info)) {
+        fprintf(
+            stderr,
+            "[giggle-engine] Unsupported GPU compute capability or invalid GIGGLE_FORCE_PATH (%s, sm_%d%d)\n",
+            arch_info.force_path_env,
+            arch_info.cc_major,
+            arch_info.cc_minor
+        );
+        return nullptr;
+    }
 
     auto* model = new GiggleModel();
     model->config = *config;
@@ -784,6 +807,85 @@ bool giggle_get_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes) {
     if (!out_free_bytes || !out_total_bytes) return false;
     cudaError_t err = cudaMemGetInfo(out_free_bytes, out_total_bytes);
     return err == cudaSuccess;
+}
+
+bool giggle_get_runtime_arch_info(giggle_runtime_arch_info_t* out_info) {
+    if (!out_info) return false;
+    std::memset(out_info, 0, sizeof(*out_info));
+
+    const char* force_env = std::getenv("GIGGLE_FORCE_PATH");
+    if (force_env && force_env[0] != '\0') {
+        std::snprintf(out_info->force_path_env, sizeof(out_info->force_path_env), "%s", force_env);
+    } else {
+        std::snprintf(out_info->force_path_env, sizeof(out_info->force_path_env), "%s", "native");
+    }
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return false;
+    }
+    out_info->device_index = dev;
+
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        return false;
+    }
+    std::snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", prop.name);
+    out_info->cc_major = prop.major;
+    out_info->cc_minor = prop.minor;
+    out_info->hw_cc = prop.major * 10 + prop.minor;
+    out_info->multi_processor_count = prop.multiProcessorCount;
+    out_info->total_global_mem_bytes = (uint64_t)prop.totalGlobalMem;
+    out_info->shared_mem_per_block_optin = (uint64_t)prop.sharedMemPerBlockOptin;
+
+    int driver_ver = 0, runtime_ver = 0;
+    if (cudaDriverGetVersion(&driver_ver) == cudaSuccess) {
+        out_info->cuda_driver_version = driver_ver;
+    }
+    if (cudaRuntimeGetVersion(&runtime_ver) == cudaSuccess) {
+        out_info->cuda_runtime_version = runtime_ver;
+    }
+
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        out_info->free_global_mem_bytes = (uint64_t)free_b;
+    }
+
+    if (out_info->hw_cc < 75) {
+        return false;
+    }
+
+    int forced_cc = giggle_parse_force_path_env(force_env);
+    if (forced_cc < 0) {
+        return false;
+    }
+    if (forced_cc > 0 && forced_cc > out_info->hw_cc) {
+        return false;
+    }
+
+    int hw_bucket = giggle_bucket_arch_path(out_info->hw_cc);
+    int active_cc = (forced_cc > 0) ? forced_cc : hw_bucket;
+    out_info->active_path_cc = active_cc;
+    out_info->emulated = (forced_cc > 0 && forced_cc != out_info->hw_cc);
+    std::snprintf(out_info->active_path_name, sizeof(out_info->active_path_name), "sm%d", active_cc);
+
+    if (active_cc == 75) {
+        fill_arch_trait_flags<75>(out_info);
+    } else if (active_cc == 80) {
+        fill_arch_trait_flags<80>(out_info);
+    } else if (active_cc == 89) {
+        fill_arch_trait_flags<89>(out_info);
+    } else {
+        fill_arch_trait_flags<120>(out_info);
+    }
+
+    // Clamp opt-in shared memory if emulating an older architecture path
+    if (active_cc < 80 && out_info->shared_mem_per_block_optin > 65536) {
+        out_info->shared_mem_per_block_optin = 65536;
+    } else if (active_cc == 89 && out_info->shared_mem_per_block_optin > 101376) {
+        out_info->shared_mem_per_block_optin = 101376;
+    }
+    return true;
 }
 
 int32_t giggle_prefill_sample(

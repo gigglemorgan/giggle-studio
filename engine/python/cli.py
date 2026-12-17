@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from engine.python.selftest import run_selftest
 from engine.python.vram_estimator import estimate_vram
 
 
@@ -94,6 +95,50 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_selftest(args: argparse.Namespace) -> int:
+    report = run_selftest(
+        model_path=args.model,
+        gen_tokens=args.gen_tokens,
+        runs=args.runs,
+    )
+    payload = json.dumps(report, indent=2)
+    if args.output_json:
+        Path(args.output_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output_json).write_text(payload + "\n", encoding="utf-8")
+
+    if args.json:
+        print(payload)
+    else:
+        gpu = report["gpu"]
+        disp = report["dispatch"]
+        print(
+            f"GPU: {gpu['name']} ({gpu['compute_capability']}) | Driver: {gpu['cuda_driver_version']} | "
+            f"Toolkit: {report['nvcc_toolkit']} | Free VRAM: {gpu['free_vram_mb']:.1f}/{gpu['total_vram_mb']:.1f} MiB"
+        )
+        print(
+            f"Path: {disp['active_path']} (tier={disp['verification_tier']}, force={disp['force_path_env']}, "
+            f"cp_async={disp['features']['cp_async']}, bf16={disp['features']['native_bf16']}, dp4a={disp['features']['dp4a']})"
+        )
+        for kr in report["kernel_parity"]:
+            flag = "PASS" if kr["passed"] else "FAIL"
+            metric = (
+                f"cos={kr['cosine_sim']} embd_diff={kr['embd_max_abs_diff']}"
+                if "cosine_sim" in kr
+                else f"max_diff={kr['max_abs_diff']}"
+                if "max_abs_diff" in kr
+                else f"tok={kr['got_token']}/{kr['expected_token']}"
+            )
+            print(f"  [{flag}] {kr['name']:<22} {metric}")
+        sb = report["short_benchmark"]
+        if sb.get("status") == "passed":
+            print(
+                f"Short Benchmark ({sb['model']}): {sb['median_tps']:.2f} tok/s (CV={sb['cv_percent']:.2f}%, pool={sb['pool_mb']:.2f} MiB)"
+            )
+        else:
+            print(f"Short Benchmark: {sb.get('status')} ({sb.get('reason', '')})")
+    return 0 if report["status"] == "passed" else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="giggle-engine", description="Giggle Engine CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -112,6 +157,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     info_p.add_argument("--json", action="store_true", help="Output JSON")
     info_p.set_defaults(func=_cmd_info)
+
+    self_p = subparsers.add_parser(
+        "selftest",
+        help="Run GPU arch dispatch, per-kernel/quant parity checks and short benchmark",
+    )
+    self_p.add_argument("--model", type=str, default=None, help="Optional GGUF model for decode bench")
+    self_p.add_argument("--gen-tokens", type=int, default=64, help="Decode tokens per bench run")
+    self_p.add_argument("--runs", type=int, default=3, help="Benchmark runs")
+    self_p.add_argument("--json", action="store_true", help="Output JSON report to stdout")
+    self_p.add_argument("--output-json", type=str, default=None, help="Write JSON report to file")
+    self_p.set_defaults(func=_cmd_selftest)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

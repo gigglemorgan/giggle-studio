@@ -1,4 +1,5 @@
 #include "giggle_cuda_common.cuh"
+#include "giggle_arch.cuh"
 
 #define QK_K 256
 
@@ -25,6 +26,7 @@ __device__ __forceinline__ void get_scale_min_k4(
 }
 
 // GEMV for Q4_K_M weights and FP16 activations (batch=1 decode)
+template <int ArchPath>
 __global__ void gemv_q4_k_kernel(
     const void* __restrict__ W_blocks,
     const half* __restrict__ x,
@@ -90,6 +92,7 @@ __global__ void gemv_q4_k_kernel(
 }
 
 // GEMV for Q4_K_M weights writing directly to FP32 logits
+template <int ArchPath>
 __global__ void gemv_q4_k_f32_kernel(
     const void* __restrict__ W_blocks,
     const half* __restrict__ x,
@@ -150,6 +153,44 @@ __global__ void gemv_q4_k_f32_kernel(
     }
 }
 
+template <int ArchPath>
+static inline void launch_gemv_q4_k_arch(
+    const void* W_blocks,
+    const half* x,
+    const half* bias,
+    const half* residual,
+    half* y,
+    int M,
+    int K,
+    cudaStream_t stream
+) {
+    constexpr int threads_per_block = GiggleArchTraits<ArchPath>::gemv_threads_per_block;
+    constexpr int warps_per_block = threads_per_block / WARP_SIZE;
+    int num_blocks = (M + warps_per_block - 1) / warps_per_block;
+
+    gemv_q4_k_kernel<ArchPath><<<num_blocks, threads_per_block, 0, stream>>>(
+        W_blocks, x, bias, residual, y, M, K
+    );
+}
+
+template <int ArchPath>
+static inline void launch_gemv_q4_k_f32_arch(
+    const void* W_blocks,
+    const half* x,
+    float* y,
+    int M,
+    int K,
+    cudaStream_t stream
+) {
+    constexpr int threads_per_block = GiggleArchTraits<ArchPath>::gemv_threads_per_block;
+    constexpr int warps_per_block = threads_per_block / WARP_SIZE;
+    int num_blocks = (M + warps_per_block - 1) / warps_per_block;
+
+    gemv_q4_k_f32_kernel<ArchPath><<<num_blocks, threads_per_block, 0, stream>>>(
+        W_blocks, x, y, M, K
+    );
+}
+
 extern "C" {
 
 void launch_gemv_q4_k(
@@ -162,13 +203,16 @@ void launch_gemv_q4_k(
     int K,
     cudaStream_t stream
 ) {
-    int threads_per_block = 256;
-    int warps_per_block = threads_per_block / WARP_SIZE;
-    int num_blocks = (M + warps_per_block - 1) / warps_per_block;
-
-    gemv_q4_k_kernel<<<num_blocks, threads_per_block, 0, stream>>>(
-        W_blocks, x, bias, residual, y, M, K
-    );
+    int path = giggle_active_arch_path();
+    if (path == 75) {
+        launch_gemv_q4_k_arch<75>(W_blocks, x, bias, residual, y, M, K, stream);
+    } else if (path == 80) {
+        launch_gemv_q4_k_arch<80>(W_blocks, x, bias, residual, y, M, K, stream);
+    } else if (path == 89) {
+        launch_gemv_q4_k_arch<89>(W_blocks, x, bias, residual, y, M, K, stream);
+    } else {
+        launch_gemv_q4_k_arch<120>(W_blocks, x, bias, residual, y, M, K, stream);
+    }
 }
 
 void launch_gemv_q4_k_f32(
@@ -179,13 +223,16 @@ void launch_gemv_q4_k_f32(
     int K,
     cudaStream_t stream
 ) {
-    int threads_per_block = 256;
-    int warps_per_block = threads_per_block / WARP_SIZE;
-    int num_blocks = (M + warps_per_block - 1) / warps_per_block;
-
-    gemv_q4_k_f32_kernel<<<num_blocks, threads_per_block, 0, stream>>>(
-        W_blocks, x, y, M, K
-    );
+    int path = giggle_active_arch_path();
+    if (path == 75) {
+        launch_gemv_q4_k_f32_arch<75>(W_blocks, x, y, M, K, stream);
+    } else if (path == 80) {
+        launch_gemv_q4_k_f32_arch<80>(W_blocks, x, y, M, K, stream);
+    } else if (path == 89) {
+        launch_gemv_q4_k_f32_arch<89>(W_blocks, x, y, M, K, stream);
+    } else {
+        launch_gemv_q4_k_f32_arch<120>(W_blocks, x, y, M, K, stream);
+    }
 }
 
 } // extern "C"

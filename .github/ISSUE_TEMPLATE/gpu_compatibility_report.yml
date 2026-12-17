@@ -1,0 +1,57 @@
+name: "GPU Compatibility Report"
+description: "Report Giggle Engine hardware compatibility, selftest results, or GPU-specific issues"
+title: "[GPU COMPAT]: "
+labels: ["gpu-compat"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please run `giggle-engine selftest --json` and `python3 scripts/doctor.py` and paste the outputs below.
+        See [docs/GPU_COMPAT.md](../../docs/GPU_COMPAT.md) for current architecture verification tiers (`Built`, `Emulated path verified`, `Hardware verified`).
+  - type: input
+    id: gpu_model
+    attributes:
+      label: GPU Model & VRAM
+      description: Example: NVIDIA GeForce RTX 3060 12GB (sm_86)
+    validations:
+      required: true
+  - type: input
+    id: driver_toolkit
+    attributes:
+      label: NVIDIA Driver & CUDA Toolkit Version
+      description: Example: Driver 580.65 / CUDA 13.0 (or Driver 570.124 / CUDA 12.8)
+    validations:
+      required: true
+  - type: dropdown
+    id: dispatch_path
+    attributes:
+      label: Dispatch Path Tested
+      options:
+        - "native (auto-detected)"
+        - "GIGGLE_FORCE_PATH=sm75"
+        - "GIGGLE_FORCE_PATH=sm80"
+        - "GIGGLE_FORCE_PATH=sm89"
+        - "GIGGLE_FORCE_PATH=sm120"
+    validations:
+      required: true
+  - type: textarea
+    id: selftest_json
+    attributes:
+      label: "`giggle-engine selftest --json` Output"
+      description: Paste the full JSON report from `.venv/bin/python -m engine.python.cli selftest --json`
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`python3 scripts/doctor.py` Output"
+      description: Paste redacted diagnostics from `python3 scripts/doctor.py`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Observed Behaviour / Error Logs
+      description: Include model tested, context length (`n_ctx`), and any build or runtime errors.

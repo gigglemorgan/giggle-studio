@@ -48,10 +48,14 @@ SUPPORTED_ARCHITECTURES = frozenset({"qwen2", "llama"})
 os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
 
 # Locate libgiggle_engine.so
-LIB_PATHS = [
+LIB_PATHS = []
+_env_lib = os.environ.get("GIGGLE_ENGINE_LIB")
+if _env_lib:
+    LIB_PATHS.append(Path(_env_lib))
+LIB_PATHS.extend([
     Path(__file__).resolve().parent.parent / "build" / "libgiggle_engine.so",
     Path(__file__).resolve().parent.parent / "lib" / "libgiggle_engine.so",
-]
+])
 
 _lib: ctypes.CDLL | None = None
 for p in LIB_PATHS:
@@ -171,6 +175,61 @@ class GiggleVramBreakdown(Structure):
         }
 
 
+class GiggleRuntimeArchInfo(Structure):
+    _fields_ = [
+        ("device_name", c_char * 256),
+        ("device_index", c_int32),
+        ("cc_major", c_int32),
+        ("cc_minor", c_int32),
+        ("hw_cc", c_int32),
+        ("active_path_cc", c_int32),
+        ("cuda_driver_version", c_int32),
+        ("cuda_runtime_version", c_int32),
+        ("multi_processor_count", c_int32),
+        ("total_global_mem_bytes", c_uint64),
+        ("free_global_mem_bytes", c_uint64),
+        ("shared_mem_per_block", c_uint64),
+        ("shared_mem_per_block_optin", c_uint64),
+        ("emulated", c_bool),
+        ("has_cp_async", c_bool),
+        ("has_native_bf16", c_bool),
+        ("has_dp4a", c_bool),
+        ("has_fp8_tc", c_bool),
+        ("has_fp4_tc", c_bool),
+        ("active_path_name", c_char * 16),
+        ("force_path_env", c_char * 32),
+    ]
+
+    def to_dict(self) -> dict[str, Any]:
+        drv = int(self.cuda_driver_version)
+        rt = int(self.cuda_runtime_version)
+        return {
+            "device_name": self.device_name.decode("utf-8", errors="replace"),
+            "device_index": int(self.device_index),
+            "compute_capability": f"sm_{self.cc_major}{self.cc_minor}",
+            "hw_cc": int(self.hw_cc),
+            "active_path_cc": int(self.active_path_cc),
+            "active_path_name": self.active_path_name.decode("utf-8", errors="replace"),
+            "force_path_env": self.force_path_env.decode("utf-8", errors="replace"),
+            "emulated": bool(self.emulated),
+            "verification_tier": "emulated" if self.emulated else "hardware",
+            "cuda_driver_version": f"{drv // 1000}.{(drv % 1000) // 10}",
+            "cuda_runtime_version": f"{rt // 1000}.{(rt % 1000) // 10}",
+            "multi_processor_count": int(self.multi_processor_count),
+            "total_global_mem_bytes": int(self.total_global_mem_bytes),
+            "free_global_mem_bytes": int(self.free_global_mem_bytes),
+            "shared_mem_per_block": int(self.shared_mem_per_block),
+            "shared_mem_per_block_optin": int(self.shared_mem_per_block_optin),
+            "features": {
+                "cp_async": bool(self.has_cp_async),
+                "native_bf16": bool(self.has_native_bf16),
+                "dp4a": bool(self.has_dp4a),
+                "fp8_tc": bool(self.has_fp8_tc),
+                "fp4_tc": bool(self.has_fp4_tc),
+            },
+        }
+
+
 if _lib is not None:
     _lib.giggle_create_model.argtypes = [POINTER(GiggleConfig), c_int32]
     _lib.giggle_create_model.restype = c_void_p
@@ -251,6 +310,9 @@ if _lib is not None:
     _lib.giggle_get_cuda_mem_info.argtypes = [POINTER(c_size_t), POINTER(c_size_t)]
     _lib.giggle_get_cuda_mem_info.restype = c_bool
 
+    _lib.giggle_get_runtime_arch_info.argtypes = [POINTER(GiggleRuntimeArchInfo)]
+    _lib.giggle_get_runtime_arch_info.restype = c_bool
+
 
 def cuda_init_context() -> bool:
     """Explicitly initialize the primary CUDA context."""
@@ -267,6 +329,17 @@ def cuda_mem_get_info() -> tuple[int, int]:
     if not _lib.giggle_get_cuda_mem_info(ctypes.byref(free_b), ctypes.byref(total_b)):
         raise RuntimeError("cudaMemGetInfo failed")
     return int(free_b.value), int(total_b.value)
+
+
+def get_runtime_arch_info() -> dict[str, Any]:
+    """Inspect active GPU compute capability, driver/runtime versions, and dispatch path."""
+    lib = _require_lib()
+    info = GiggleRuntimeArchInfo()
+    if not lib.giggle_get_runtime_arch_info(ctypes.byref(info)):
+        raise RuntimeError(
+            "GPU compute capability < sm_75 or invalid GIGGLE_FORCE_PATH override"
+        )
+    return info.to_dict()
 
 
 def _get_field(reader: gguf.GGUFReader, key: str, default: Any = None) -> Any:

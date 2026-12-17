@@ -196,6 +196,36 @@ bool giggle_cuda_init_context(void);
  */
 bool giggle_get_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes);
 
+typedef struct {
+    char device_name[256];
+    int32_t device_index;
+    int32_t cc_major;
+    int32_t cc_minor;
+    int32_t hw_cc;
+    int32_t active_path_cc;
+    int32_t cuda_driver_version;
+    int32_t cuda_runtime_version;
+    int32_t multi_processor_count;
+    uint64_t total_global_mem_bytes;
+    uint64_t free_global_mem_bytes;
+    uint64_t shared_mem_per_block;
+    uint64_t shared_mem_per_block_optin;
+    bool emulated;
+    bool has_cp_async;
+    bool has_native_bf16;
+    bool has_dp4a;
+    bool has_fp8_tc;
+    bool has_fp4_tc;
+    char active_path_name[16];
+    char force_path_env[32];
+} giggle_runtime_arch_info_t;
+
+/**
+ * Inspect GPU compute capability, driver/toolkit versions, and active dispatch path
+ * (respecting GIGGLE_FORCE_PATH=sm75|sm80|sm89|sm120). Returns false if CC < sm_75 or invalid override.
+ */
+bool giggle_get_runtime_arch_info(giggle_runtime_arch_info_t* out_info);
+
 #ifdef __cplusplus
 }
 #endif
