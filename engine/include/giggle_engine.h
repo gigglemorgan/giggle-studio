@@ -226,6 +226,39 @@ typedef struct {
  */
 bool giggle_get_runtime_arch_info(giggle_runtime_arch_info_t* out_info);
 
+/**
+ * Measure achievable GPU device-to-device bandwidth using a vectorized uint4 copy kernel
+ * and cudaMemcpyAsync D2D across buffer_bytes over iters iterations.
+ */
+bool giggle_measure_d2d_bandwidth(
+    size_t buffer_bytes,
+    int32_t iters,
+    double* out_kernel_gbps,
+    double* out_memcpy_gbps
+);
+
+#define GIGGLE_PROF_CAT_COUNT 13
+
+typedef struct {
+    double avg_ms[GIGGLE_PROF_CAT_COUNT];
+    uint64_t bytes_per_token[GIGGLE_PROF_CAT_COUNT];
+    uint32_t calls_per_token[GIGGLE_PROF_CAT_COUNT];
+    uint32_t quant_mask[GIGGLE_PROF_CAT_COUNT];
+    double total_gpu_ms_per_tok;
+    double wall_ms_per_tok;
+    int32_t profiled_tokens;
+} giggle_decode_profile_t;
+
+/**
+ * Profile per-kernel GPU time and bytes/token over profile_tokens decode steps.
+ */
+bool giggle_profile_decode(
+    giggle_model_handle_t handle,
+    int32_t prompt_len,
+    int32_t profile_tokens,
+    giggle_decode_profile_t* out_profile
+);
+
 #ifdef __cplusplus
 }
 #endif

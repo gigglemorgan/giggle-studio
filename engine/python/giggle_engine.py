@@ -16,6 +16,7 @@ from ctypes import (
     c_bool,
     c_char,
     c_char_p,
+    c_double,
     c_float,
     c_int32,
     c_int64,
@@ -230,6 +231,35 @@ class GiggleRuntimeArchInfo(Structure):
         }
 
 
+PROFILE_CATEGORIES = (
+    "embd_lookup",
+    "rmsnorm",
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "rope_kv",
+    "attention",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "swiglu",
+    "down_proj",
+    "lm_head_argmax",
+)
+
+
+class GiggleDecodeProfile(Structure):
+    _fields_ = [
+        ("avg_ms", c_double * 13),
+        ("bytes_per_token", c_uint64 * 13),
+        ("calls_per_token", c_uint32 * 13),
+        ("quant_mask", c_uint32 * 13),
+        ("total_gpu_ms_per_tok", c_double),
+        ("wall_ms_per_tok", c_double),
+        ("profiled_tokens", c_int32),
+    ]
+
+
 if _lib is not None:
     _lib.giggle_create_model.argtypes = [POINTER(GiggleConfig), c_int32]
     _lib.giggle_create_model.restype = c_void_p
@@ -313,6 +343,12 @@ if _lib is not None:
     _lib.giggle_get_runtime_arch_info.argtypes = [POINTER(GiggleRuntimeArchInfo)]
     _lib.giggle_get_runtime_arch_info.restype = c_bool
 
+    _lib.giggle_measure_d2d_bandwidth.argtypes = [c_size_t, c_int32, POINTER(c_double), POINTER(c_double)]
+    _lib.giggle_measure_d2d_bandwidth.restype = c_bool
+
+    _lib.giggle_profile_decode.argtypes = [c_void_p, c_int32, c_int32, POINTER(GiggleDecodeProfile)]
+    _lib.giggle_profile_decode.restype = c_bool
+
 
 def cuda_init_context() -> bool:
     """Explicitly initialize the primary CUDA context."""
@@ -340,6 +376,28 @@ def get_runtime_arch_info() -> dict[str, Any]:
             "GPU compute capability < sm_75 or invalid GIGGLE_FORCE_PATH override"
         )
     return info.to_dict()
+
+
+def measure_d2d_bandwidth(buffer_mb: int = 128, iters: int = 50) -> dict[str, float]:
+    """Measure achievable GPU D2D copy bandwidth (kernel uint4 copy & cudaMemcpyAsync)."""
+    lib = _require_lib()
+    kern_gbps = c_double()
+    memcpy_gbps = c_double()
+    ok = lib.giggle_measure_d2d_bandwidth(
+        c_size_t(buffer_mb * 1024 * 1024),
+        c_int32(iters),
+        ctypes.byref(kern_gbps),
+        ctypes.byref(memcpy_gbps),
+    )
+    if not ok:
+        raise RuntimeError("giggle_measure_d2d_bandwidth failed")
+    return {
+        "buffer_mb": float(buffer_mb),
+        "iters": float(iters),
+        "kernel_uint4_gbps": float(kern_gbps.value),
+        "cuda_memcpy_d2d_gbps": float(memcpy_gbps.value),
+        "peak_gbps": float(max(kern_gbps.value, memcpy_gbps.value)),
+    }
 
 
 def _get_field(reader: gguf.GGUFReader, key: str, default: Any = None) -> Any:
@@ -735,6 +793,46 @@ class GiggleEngine:
         if not self._lib.giggle_get_vram_breakdown(self._handle, ctypes.byref(bd)):
             raise RuntimeError("giggle_get_vram_breakdown failed")
         return bd.to_dict()
+
+    def profile_decode(
+        self, prompt_len: int = 32, profile_tokens: int = 64
+    ) -> dict[str, Any]:
+        """Measure per-kernel cudaEvent latency and achieved GB/s across decode steps."""
+        if not self._handle:
+            raise RuntimeError("Model is closed")
+        prof = GiggleDecodeProfile()
+        if not self._lib.giggle_profile_decode(
+            self._handle, c_int32(prompt_len), c_int32(profile_tokens), ctypes.byref(prof)
+        ):
+            raise RuntimeError("giggle_profile_decode failed")
+        type_names = {1: "F16", 6: "Q5_0", 8: "Q8_0", 12: "Q4_K", 14: "Q6_K"}
+        categories = []
+        for idx, name in enumerate(PROFILE_CATEGORIES):
+            avg_ms = float(prof.avg_ms[idx])
+            bpt = int(prof.bytes_per_token[idx])
+            gbps = (float(bpt) / (avg_ms * 1e6)) if avg_ms > 0.0 else 0.0
+            qmask = int(prof.quant_mask[idx])
+            qtypes = [tname for tid, tname in type_names.items() if qmask & (1 << tid)]
+            categories.append({
+                "category": name,
+                "calls_per_token": int(prof.calls_per_token[idx]),
+                "quant_types": "+".join(qtypes) if qtypes else "-",
+                "avg_ms": avg_ms,
+                "pct_gpu_time": (
+                    (avg_ms / float(prof.total_gpu_ms_per_tok)) * 100.0
+                    if prof.total_gpu_ms_per_tok > 0
+                    else 0.0
+                ),
+                "bytes_per_token": bpt,
+                "achieved_gbps": gbps,
+            })
+        return {
+            "prompt_len": prompt_len,
+            "profiled_tokens": int(prof.profiled_tokens),
+            "total_gpu_ms_per_tok": float(prof.total_gpu_ms_per_tok),
+            "wall_ms_per_tok": float(prof.wall_ms_per_tok),
+            "categories": categories,
+        }
 
     def reset_kv_cache(self) -> None:
         if not self._handle:

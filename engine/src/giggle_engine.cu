@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cstdio>
 #include <iostream>
+#include <chrono>
 
 // Kernel declarations
 extern "C" {
@@ -1113,6 +1114,295 @@ int32_t giggle_decode_step(
     }
 
     return next_token;
+}
+
+__global__ void d2d_copy_uint4_kernel(
+    const uint4* __restrict__ src,
+    uint4* __restrict__ dst,
+    size_t n_vec4
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = idx; i < n_vec4; i += stride) {
+        dst[i] = src[i];
+    }
+}
+
+bool giggle_measure_d2d_bandwidth(
+    size_t buffer_bytes,
+    int32_t iters,
+    double* out_kernel_gbps,
+    double* out_memcpy_gbps
+) {
+    if (!out_kernel_gbps || !out_memcpy_gbps || buffer_bytes < 1024 || iters <= 0) {
+        return false;
+    }
+    size_t n_vec4 = buffer_bytes / sizeof(uint4);
+    size_t aligned_bytes = n_vec4 * sizeof(uint4);
+    void* d_src = nullptr;
+    void* d_dst = nullptr;
+    if (cudaMalloc(&d_src, aligned_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&d_dst, aligned_bytes) != cudaSuccess) {
+        cudaFree(d_src);
+        return false;
+    }
+    CUDA_CHECK(cudaMemset(d_src, 0x5A, aligned_bytes));
+    CUDA_CHECK(cudaMemset(d_dst, 0x00, aligned_bytes));
+
+    cudaStream_t st = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&st));
+    cudaEvent_t ev_start{}, ev_stop{};
+    CUDA_CHECK(cudaEventCreate(&ev_start));
+    CUDA_CHECK(cudaEventCreate(&ev_stop));
+
+    int threads = 256;
+    int blocks = 1024;
+    // Warmup
+    for (int i = 0; i < 5; ++i) {
+        d2d_copy_uint4_kernel<<<blocks, threads, 0, st>>>((const uint4*)d_src, (uint4*)d_dst, n_vec4);
+        CUDA_CHECK(cudaMemcpyAsync(d_dst, d_src, aligned_bytes, cudaMemcpyDeviceToDevice, st));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    // Kernel copy (reads aligned_bytes + writes aligned_bytes = 2 * aligned_bytes per iter)
+    CUDA_CHECK(cudaEventRecord(ev_start, st));
+    for (int i = 0; i < iters; ++i) {
+        d2d_copy_uint4_kernel<<<blocks, threads, 0, st>>>((const uint4*)d_src, (uint4*)d_dst, n_vec4);
+    }
+    CUDA_CHECK(cudaEventRecord(ev_stop, st));
+    CUDA_CHECK(cudaEventSynchronize(ev_stop));
+    float kern_ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&kern_ms, ev_start, ev_stop));
+
+    // cudaMemcpyAsync D2D
+    CUDA_CHECK(cudaEventRecord(ev_start, st));
+    for (int i = 0; i < iters; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(d_dst, d_src, aligned_bytes, cudaMemcpyDeviceToDevice, st));
+    }
+    CUDA_CHECK(cudaEventRecord(ev_stop, st));
+    CUDA_CHECK(cudaEventSynchronize(ev_stop));
+    float memcpy_ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&memcpy_ms, ev_start, ev_stop));
+
+    double total_bytes_moved = 2.0 * (double)aligned_bytes * (double)iters;
+    *out_kernel_gbps = (kern_ms > 0.0f) ? (total_bytes_moved / ((double)kern_ms * 1e6)) : 0.0;
+    *out_memcpy_gbps = (memcpy_ms > 0.0f) ? (total_bytes_moved / ((double)memcpy_ms * 1e6)) : 0.0;
+
+    cudaEventDestroy(ev_start);
+    cudaEventDestroy(ev_stop);
+    cudaStreamDestroy(st);
+    cudaFree(d_src);
+    cudaFree(d_dst);
+    return true;
+}
+
+bool giggle_profile_decode(
+    giggle_model_handle_t handle,
+    int32_t prompt_len,
+    int32_t profile_tokens,
+    giggle_decode_profile_t* out_profile
+) {
+    if (!handle || !out_profile || profile_tokens <= 0) return false;
+    std::memset(out_profile, 0, sizeof(*out_profile));
+    auto* model = (GiggleModel*)handle;
+
+    giggle_reset_kv_cache(handle);
+    int cur_tok = 1;
+    for (int p = 0; p < prompt_len; ++p) {
+        cur_tok = giggle_decode_step(handle, (p % 100) + 1, p, nullptr);
+    }
+
+    int hidden = model->config.hidden_size;
+    int inter = model->config.intermediate_size;
+    int num_q_heads = model->config.num_attention_heads;
+    int num_kv_heads = model->config.num_key_value_heads;
+    int head_dim = model->config.head_dim;
+    int layers = model->config.num_hidden_layers;
+    float eps = model->config.rms_norm_eps;
+    float rope_base = model->config.rope_freq_base;
+    int rope_type = model->config.rope_type;
+    int kv_type_k = model->config.kv_type_k;
+    int kv_type_v = model->config.kv_type_v;
+    cudaStream_t st = model->stream;
+
+    // Categories:
+    // 0: embd_lookup, 1: rmsnorm, 2: q_proj, 3: k_proj, 4: v_proj,
+    // 5: rope_kv, 6: attention, 7: o_proj, 8: gate_proj, 9: up_proj,
+    // 10: swiglu, 11: down_proj, 12: lm_head_argmax
+    const int n_ops_per_step = 1 + layers * 12 + 2; // embd + 12/layer + final_norm + lm_head
+    std::vector<cudaEvent_t> evs((size_t)n_ops_per_step + 1);
+    std::vector<int> op_cat((size_t)n_ops_per_step);
+    for (auto& e : evs) {
+        CUDA_CHECK(cudaEventCreate(&e));
+    }
+
+    double sum_ms[GIGGLE_PROF_CAT_COUNT] = {0};
+    double sum_bytes[GIGGLE_PROF_CAT_COUNT] = {0};
+    double total_gpu_ms = 0.0;
+    double total_wall_ms = 0.0;
+
+    for (int step = 0; step < profile_tokens; ++step) {
+        int pos = prompt_len + step;
+        if (!ensure_kv_pages_for_pos(model, pos)) {
+            for (auto& e : evs) cudaEventDestroy(e);
+            return false;
+        }
+        if (pos + 1 > model->kv_used_tokens) {
+            model->kv_used_tokens = pos + 1;
+        }
+
+        int op_idx = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        CUDA_CHECK(cudaEventRecord(evs[0], st));
+
+        // 0: embd_lookup
+        int32_t tok = (cur_tok >= 0 && cur_tok < model->config.vocab_size) ? cur_tok : 0;
+        if (model->token_embd_on_host && model->h_token_embd) {
+            const uint8_t* src_row = model->h_token_embd + (size_t)tok * model->token_embd_row_bytes;
+            std::memcpy(model->h_embd_row_staging, src_row, model->token_embd_row_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(model->d_embd_row_staging, model->h_embd_row_staging, model->token_embd_row_bytes, cudaMemcpyHostToDevice, st));
+            launch_embed_row_dequant(model->d_embd_row_staging, model->token_embd.type, 0, model->d_act_x, hidden, st);
+            sum_bytes[0] += (double)model->token_embd_row_bytes + (double)hidden * sizeof(half);
+        } else if (model->token_embd.d_ptr) {
+            launch_embed_row_dequant(model->token_embd.d_ptr, model->token_embd.type, tok, model->d_act_x, hidden, st);
+            sum_bytes[0] += (double)model->token_embd_row_bytes + (double)hidden * sizeof(half);
+        }
+        if (step == 0) {
+            out_profile->calls_per_token[0] += 1;
+            out_profile->quant_mask[0] |= (1u << (uint32_t)model->token_embd.type);
+        }
+        op_cat[op_idx] = 0;
+        CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+        for (int l = 0; l < layers; ++l) {
+            auto& layer = model->layers[l];
+            // rmsnorm
+            launch_rmsnorm_fp16(model->d_act_x, layer.d_attn_norm, model->d_act_norm, 1, hidden, eps, st);
+            sum_bytes[1] += 3.0 * (double)hidden * sizeof(half);
+            op_cat[op_idx] = 1;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            // q, k, v
+            dispatch_gemv(layer.q_weight, model->d_act_norm, layer.d_q_bias, nullptr, model->d_act_q, st);
+            sum_bytes[2] += (double)layer.q_weight.bytes + (double)(layer.q_weight.K + layer.q_weight.M) * sizeof(half);
+            op_cat[op_idx] = 2;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            dispatch_gemv(layer.k_weight, model->d_act_norm, layer.d_k_bias, nullptr, model->d_act_k, st);
+            sum_bytes[3] += (double)layer.k_weight.bytes + (double)(layer.k_weight.K + layer.k_weight.M) * sizeof(half);
+            op_cat[op_idx] = 3;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            dispatch_gemv(layer.v_weight, model->d_act_norm, layer.d_v_bias, nullptr, model->d_act_v, st);
+            sum_bytes[4] += (double)layer.v_weight.bytes + (double)(layer.v_weight.K + layer.v_weight.M) * sizeof(half);
+            op_cat[op_idx] = 4;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            // rope + kv write
+            launch_rope_paged(model->d_act_q, model->d_act_k, model->d_act_v, model->d_k_pages, model->d_v_pages, l, pos, num_q_heads, num_kv_heads, head_dim, rope_base, rope_type, model->d_rope_freqs, kv_type_k, kv_type_v, st);
+            sum_bytes[5] += (double)(2 * num_q_heads * head_dim) * sizeof(half) + (double)num_kv_heads * (kv_vec_bytes_host(kv_type_k, head_dim) + kv_vec_bytes_host(kv_type_v, head_dim) + 2 * head_dim * sizeof(half));
+            op_cat[op_idx] = 5;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            // attention
+            launch_decode_attention_paged(model->d_act_q, model->d_k_pages, model->d_v_pages, model->d_act_attn_out, l, pos + 1, num_q_heads, num_kv_heads, head_dim, kv_type_k, kv_type_v, st);
+            sum_bytes[6] += (double)(pos + 1) * num_kv_heads * (kv_vec_bytes_host(kv_type_k, head_dim) + kv_vec_bytes_host(kv_type_v, head_dim)) + (double)(2 * num_q_heads * head_dim) * sizeof(half);
+            op_cat[op_idx] = 6;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            // o_proj
+            dispatch_gemv(layer.o_weight, model->d_act_attn_out, nullptr, model->d_act_x, model->d_act_x, st);
+            sum_bytes[7] += (double)layer.o_weight.bytes + (double)(layer.o_weight.K + 2 * layer.o_weight.M) * sizeof(half);
+            op_cat[op_idx] = 7;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            // pre-ffn rmsnorm
+            launch_rmsnorm_fp16(model->d_act_x, layer.d_ffn_norm, model->d_act_norm, 1, hidden, eps, st);
+            sum_bytes[1] += 3.0 * (double)hidden * sizeof(half);
+            op_cat[op_idx] = 1;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            // gate, up
+            dispatch_gemv(layer.gate_weight, model->d_act_norm, nullptr, nullptr, model->d_act_gate, st);
+            sum_bytes[8] += (double)layer.gate_weight.bytes + (double)(layer.gate_weight.K + layer.gate_weight.M) * sizeof(half);
+            op_cat[op_idx] = 8;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            dispatch_gemv(layer.up_weight, model->d_act_norm, nullptr, nullptr, model->d_act_up, st);
+            sum_bytes[9] += (double)layer.up_weight.bytes + (double)(layer.up_weight.K + layer.up_weight.M) * sizeof(half);
+            op_cat[op_idx] = 9;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            // swiglu
+            launch_swiglu(model->d_act_gate, model->d_act_up, model->d_act_gate, inter, st);
+            sum_bytes[10] += 3.0 * (double)inter * sizeof(half);
+            op_cat[op_idx] = 10;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            // down
+            dispatch_gemv(layer.down_weight, model->d_act_gate, nullptr, model->d_act_x, model->d_act_x, st);
+            sum_bytes[11] += (double)layer.down_weight.bytes + (double)(layer.down_weight.K + 2 * layer.down_weight.M) * sizeof(half);
+            op_cat[op_idx] = 11;
+            CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+            if (step == 0) {
+                out_profile->calls_per_token[1] += 2;
+                out_profile->calls_per_token[2] += 1; out_profile->quant_mask[2] |= (1u << (uint32_t)layer.q_weight.type);
+                out_profile->calls_per_token[3] += 1; out_profile->quant_mask[3] |= (1u << (uint32_t)layer.k_weight.type);
+                out_profile->calls_per_token[4] += 1; out_profile->quant_mask[4] |= (1u << (uint32_t)layer.v_weight.type);
+                out_profile->calls_per_token[5] += 1;
+                out_profile->calls_per_token[6] += 1;
+                out_profile->calls_per_token[7] += 1; out_profile->quant_mask[7] |= (1u << (uint32_t)layer.o_weight.type);
+                out_profile->calls_per_token[8] += 1; out_profile->quant_mask[8] |= (1u << (uint32_t)layer.gate_weight.type);
+                out_profile->calls_per_token[9] += 1; out_profile->quant_mask[9] |= (1u << (uint32_t)layer.up_weight.type);
+                out_profile->calls_per_token[10] += 1;
+                out_profile->calls_per_token[11] += 1; out_profile->quant_mask[11] |= (1u << (uint32_t)layer.down_weight.type);
+            }
+        }
+
+        // final norm
+        launch_rmsnorm_fp16(model->d_act_x, model->d_output_norm, model->d_act_norm, 1, hidden, eps, st);
+        sum_bytes[1] += 3.0 * (double)hidden * sizeof(half);
+        op_cat[op_idx] = 1;
+        CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+
+        // lm_head + argmax
+        cur_tok = launch_lm_head_argmax(model->output_weight.d_ptr, model->output_weight.type, model->d_act_norm, model->output_weight.M, model->output_weight.K, model->d_partial_vals, model->d_partial_ids, model->d_sample_out, st);
+        sum_bytes[12] += (double)model->output_weight.bytes + (double)model->output_weight.K * sizeof(half);
+        op_cat[op_idx] = 12;
+        CUDA_CHECK(cudaEventRecord(evs[++op_idx], st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        auto t1 = std::chrono::steady_clock::now();
+
+        if (step == 0) {
+            out_profile->calls_per_token[1] += 1;
+            out_profile->calls_per_token[12] += 1;
+            out_profile->quant_mask[12] |= (1u << (uint32_t)model->output_weight.type);
+        }
+
+        for (int i = 0; i < n_ops_per_step; ++i) {
+            float dt = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&dt, evs[i], evs[i + 1]));
+            sum_ms[op_cat[i]] += (double)dt;
+        }
+        float step_gpu_dt = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&step_gpu_dt, evs[0], evs[n_ops_per_step]));
+        total_gpu_ms += (double)step_gpu_dt;
+        total_wall_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    for (int c = 0; c < GIGGLE_PROF_CAT_COUNT; ++c) {
+        out_profile->avg_ms[c] = sum_ms[c] / (double)profile_tokens;
+        out_profile->bytes_per_token[c] = (uint64_t)(sum_bytes[c] / (double)profile_tokens);
+    }
+    out_profile->total_gpu_ms_per_tok = total_gpu_ms / (double)profile_tokens;
+    out_profile->wall_ms_per_tok = total_wall_ms / (double)profile_tokens;
+    out_profile->profiled_tokens = profile_tokens;
+
+    for (auto& e : evs) {
+        cudaEventDestroy(e);
+    }
+    return true;
 }
 
 } // extern "C"

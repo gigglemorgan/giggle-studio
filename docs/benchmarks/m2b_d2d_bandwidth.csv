@@ -1,0 +1,2 @@
+timestamp,gpu_name,buffer_mb,iters,kernel_uint4_gbps,cuda_memcpy_d2d_gbps,peak_gbps
+2026-12-17 10:18:19,NVIDIA GeForce RTX 5070,128,50,592.39,590.84,592.39
