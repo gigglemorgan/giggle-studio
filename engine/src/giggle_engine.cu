@@ -34,6 +34,8 @@ void launch_quantize_q8_1(const half* x, void* y_q8_1, int K, cudaStream_t strea
 
 void launch_gemv_q6_k(const void* W_blocks, const half* x, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
 void launch_gemv_q6_k_q8_1(const void* W_blocks, const void* x_q8, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
+void launch_gemv_q6_k_repacked_q8_1(const void* W_repacked, const void* x_q8, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
+void launch_gemv_q6_k_repacked_f32(const void* W_repacked, const half* x, float* y, int M, int K, cudaStream_t stream);
 void launch_gemv_q6_k_f32(const void* W_blocks, const half* x, float* y, int M, int K, cudaStream_t stream);
 
 void launch_decode_attention(const half* q, const half* k_cache, const half* v_cache, half* out, int cur_seq_len, int num_q_heads, int num_kv_heads, int head_dim, int max_ctx, cudaStream_t stream);
@@ -50,6 +52,7 @@ struct TensorWeight {
     int32_t M = 0;
     int32_t K = 0;
     size_t bytes = 0;
+    bool repacked = false;
 };
 
 struct LayerWeights {
@@ -269,8 +272,7 @@ static bool ensure_kv_pages_for_pos(GiggleModel* model, int32_t pos) {
 }
 
 static inline bool is_q8_1_quant_supported(int32_t w_type) {
-    // Q5_0, Q8_0, and Q4_K benefit immediately from Q8_1 __dp4a; unrepacked Q6_K stays on FP16 until 128-bit repack.
-    return w_type == 6 || w_type == 8 || w_type == 12;
+    return w_type == 6 || w_type == 8 || w_type == 12 || w_type == 14;
 }
 
 static void dispatch_gemv(
@@ -304,7 +306,9 @@ static void dispatch_gemv(
             launch_gemv_q4_k(w.d_ptr, x, bias, residual, y, w.M, w.K, stream);
         }
     } else if (w.type == 14) { // Q6_K
-        if (x_q8) {
+        if (x_q8 && w.repacked) {
+            launch_gemv_q6_k_repacked_q8_1(w.d_ptr, x_q8, bias, residual, y, w.M, w.K, stream);
+        } else if (x_q8) {
             launch_gemv_q6_k_q8_1(w.d_ptr, x_q8, bias, residual, y, w.M, w.K, stream);
         } else {
             launch_gemv_q6_k(w.d_ptr, x, bias, residual, y, w.M, w.K, stream);
@@ -330,7 +334,11 @@ static void dispatch_gemv_f32(
     } else if (w.type == 12) {
         launch_gemv_q4_k_f32(w.d_ptr, x, y, w.M, w.K, stream);
     } else if (w.type == 14) {
-        launch_gemv_q6_k_f32(w.d_ptr, x, y, w.M, w.K, stream);
+        if (w.repacked) {
+            launch_gemv_q6_k_repacked_f32(w.d_ptr, x, y, w.M, w.K, stream);
+        } else {
+            launch_gemv_q6_k_f32(w.d_ptr, x, y, w.M, w.K, stream);
+        }
     } else {
         fprintf(stderr, "[giggle-engine] Unsupported LM head tensor type %d in dispatch_gemv_f32\n", w.type);
     }
@@ -512,6 +520,44 @@ static void* upload_tensor_to_device(
     return d_ptr;
 }
 
+static void upload_matrix_weight(
+    GiggleModel* model,
+    giggle_vram_tag_t tag,
+    TensorWeight& w,
+    int32_t tensor_type,
+    const void* host_data,
+    size_t data_bytes,
+    int32_t M,
+    int32_t K,
+    size_t num_elements
+) {
+    w.type = tensor_type;
+    w.M = M;
+    w.K = K;
+    w.bytes = data_bytes;
+    w.repacked = false;
+
+    if (tensor_type == 14 && K >= 256 && (K % 256 == 0)) {
+        size_t total_blocks = (size_t)M * (size_t)(K / 256);
+        if (data_bytes == total_blocks * 210) {
+            std::vector<uint8_t> repacked(data_bytes);
+            uint8_t* bodies = repacked.data();
+            uint8_t* ds = repacked.data() + total_blocks * 208;
+            const uint8_t* src = (const uint8_t*)host_data;
+            for (size_t i = 0; i < total_blocks; ++i) {
+                std::memcpy(bodies + i * 208, src + i * 210, 208);
+                std::memcpy(ds + i * 2, src + i * 210 + 208, 2);
+            }
+            w.d_ptr = arena_alloc_weight(model, tag, data_bytes);
+            CUDA_CHECK(cudaMemcpy(w.d_ptr, repacked.data(), data_bytes, cudaMemcpyHostToDevice));
+            w.repacked = true;
+            return;
+        }
+    }
+
+    w.d_ptr = upload_tensor_to_device(model, tag, tensor_type, host_data, data_bytes, num_elements, false);
+}
+
 bool giggle_set_tensor(
     giggle_model_handle_t handle,
     const char* tensor_name,
@@ -567,13 +613,7 @@ bool giggle_set_tensor(
         return true;
     }
     if (name == "output.weight") {
-        model->output_weight.d_ptr = upload_tensor_to_device(
-            model, GIGGLE_VRAM_TAG_WEIGHTS_OUTPUT, tensor_type, host_data, data_bytes, num_elements, false
-        );
-        model->output_weight.type = tensor_type;
-        model->output_weight.M = M;
-        model->output_weight.K = K;
-        model->output_weight.bytes = data_bytes;
+        upload_matrix_weight(model, GIGGLE_VRAM_TAG_WEIGHTS_OUTPUT, model->output_weight, tensor_type, host_data, data_bytes, M, K, num_elements);
         return true;
     }
 
@@ -593,11 +633,7 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "attn_q.weight") {
-                l.q_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
-                l.q_weight.type = tensor_type;
-                l.q_weight.M = M;
-                l.q_weight.K = K;
-                l.q_weight.bytes = data_bytes;
+                upload_matrix_weight(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, l.q_weight, tensor_type, host_data, data_bytes, M, K, num_elements);
                 return true;
             }
             if (sub == "attn_q.bias") {
@@ -605,11 +641,7 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "attn_k.weight") {
-                l.k_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
-                l.k_weight.type = tensor_type;
-                l.k_weight.M = M;
-                l.k_weight.K = K;
-                l.k_weight.bytes = data_bytes;
+                upload_matrix_weight(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, l.k_weight, tensor_type, host_data, data_bytes, M, K, num_elements);
                 return true;
             }
             if (sub == "attn_k.bias") {
@@ -617,11 +649,7 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "attn_v.weight") {
-                l.v_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
-                l.v_weight.type = tensor_type;
-                l.v_weight.M = M;
-                l.v_weight.K = K;
-                l.v_weight.bytes = data_bytes;
+                upload_matrix_weight(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, l.v_weight, tensor_type, host_data, data_bytes, M, K, num_elements);
                 return true;
             }
             if (sub == "attn_v.bias") {
@@ -629,11 +657,7 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "attn_output.weight") {
-                l.o_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
-                l.o_weight.type = tensor_type;
-                l.o_weight.M = M;
-                l.o_weight.K = K;
-                l.o_weight.bytes = data_bytes;
+                upload_matrix_weight(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, l.o_weight, tensor_type, host_data, data_bytes, M, K, num_elements);
                 return true;
             }
             if (sub == "ffn_norm.weight") {
@@ -641,27 +665,15 @@ bool giggle_set_tensor(
                 return true;
             }
             if (sub == "ffn_gate.weight") {
-                l.gate_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
-                l.gate_weight.type = tensor_type;
-                l.gate_weight.M = M;
-                l.gate_weight.K = K;
-                l.gate_weight.bytes = data_bytes;
+                upload_matrix_weight(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, l.gate_weight, tensor_type, host_data, data_bytes, M, K, num_elements);
                 return true;
             }
             if (sub == "ffn_up.weight") {
-                l.up_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
-                l.up_weight.type = tensor_type;
-                l.up_weight.M = M;
-                l.up_weight.K = K;
-                l.up_weight.bytes = data_bytes;
+                upload_matrix_weight(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, l.up_weight, tensor_type, host_data, data_bytes, M, K, num_elements);
                 return true;
             }
             if (sub == "ffn_down.weight") {
-                l.down_weight.d_ptr = upload_tensor_to_device(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, tensor_type, host_data, data_bytes, num_elements, false);
-                l.down_weight.type = tensor_type;
-                l.down_weight.M = M;
-                l.down_weight.K = K;
-                l.down_weight.bytes = data_bytes;
+                upload_matrix_weight(model, GIGGLE_VRAM_TAG_WEIGHTS_LAYER, l.down_weight, tensor_type, host_data, data_bytes, M, K, num_elements);
                 return true;
             }
         }
@@ -1133,9 +1145,10 @@ int32_t giggle_decode_step(
         // Fused LM head + block argmax: zero vocab_size logits allocation, only 4B token id leaves GPU
         if (is_q8_1_quant_supported(model->output_weight.type)) {
             launch_quantize_q8_1(model->d_act_norm, model->d_act_q8_1, hidden, st);
+            int32_t lm_wtype = (model->output_weight.type == 14 && model->output_weight.repacked) ? 114 : model->output_weight.type;
             next_token = launch_lm_head_argmax_q8_1(
                 model->output_weight.d_ptr,
-                model->output_weight.type,
+                lm_wtype,
                 model->d_act_q8_1,
                 model->output_weight.M,
                 model->output_weight.K,
@@ -1464,7 +1477,8 @@ bool giggle_profile_decode(
         // lm_head + argmax
         if (is_q8_1_quant_supported(model->output_weight.type)) {
             launch_quantize_q8_1(model->d_act_norm, model->d_act_q8_1, hidden, st);
-            cur_tok = launch_lm_head_argmax_q8_1(model->output_weight.d_ptr, model->output_weight.type, model->d_act_q8_1, model->output_weight.M, model->output_weight.K, model->d_partial_vals, model->d_partial_ids, model->d_sample_out, st);
+            int32_t lm_wtype = (model->output_weight.type == 14 && model->output_weight.repacked) ? 114 : model->output_weight.type;
+            cur_tok = launch_lm_head_argmax_q8_1(model->output_weight.d_ptr, lm_wtype, model->d_act_q8_1, model->output_weight.M, model->output_weight.K, model->d_partial_vals, model->d_partial_ids, model->d_sample_out, st);
         } else {
             cur_tok = launch_lm_head_argmax(model->output_weight.d_ptr, model->output_weight.type, model->d_act_norm, model->output_weight.M, model->output_weight.K, model->d_partial_vals, model->d_partial_ids, model->d_sample_out, st);
         }

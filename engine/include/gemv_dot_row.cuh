@@ -31,6 +31,13 @@ struct giggle_block_q6_K {
     half d;
 };
 
+// 208-byte (13 x 16B) repacked Q6_K body stored contiguously per tensor, followed by half d[total_blocks].
+struct __align__(16) giggle_block_q6_K_body208 {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+};
+
 __device__ __forceinline__ float dot_row_f16(
     const half* __restrict__ row,
     const half* __restrict__ x,
@@ -362,6 +369,94 @@ __device__ __forceinline__ float dot_row_q6_k_q8_1(
     float acc = 0.0f;
     for (int b = 0; b < num_blocks; ++b) {
         acc += q6_k_block_dot_q8_1_warp(row_blocks[b], x_q8 + b * 8, lane);
+    }
+    return warp_reduce_sum(acc);
+}
+
+__device__ __forceinline__ int q6k_dp4a_sub16(
+    uint4 ql_v,
+    uint4 qh_v,
+    uint4 x_v,
+    int ql_shift,
+    int qh_shift
+) {
+    int d_u = __dp4a((int)(((ql_v.x >> ql_shift) & 0x0F0F0F0Fu) | (((qh_v.x >> qh_shift) & 0x03030303u) << 4)), (int)x_v.x, 0);
+    d_u     = __dp4a((int)(((ql_v.y >> ql_shift) & 0x0F0F0F0Fu) | (((qh_v.y >> qh_shift) & 0x03030303u) << 4)), (int)x_v.y, d_u);
+    d_u     = __dp4a((int)(((ql_v.z >> ql_shift) & 0x0F0F0F0Fu) | (((qh_v.z >> qh_shift) & 0x03030303u) << 4)), (int)x_v.z, d_u);
+    d_u     = __dp4a((int)(((ql_v.w >> ql_shift) & 0x0F0F0F0Fu) | (((qh_v.w >> qh_shift) & 0x03030303u) << 4)), (int)x_v.w, d_u);
+
+    int sx = __dp4a(0x01010101, (int)x_v.x, 0);
+    sx     = __dp4a(0x01010101, (int)x_v.y, sx);
+    sx     = __dp4a(0x01010101, (int)x_v.z, sx);
+    sx     = __dp4a(0x01010101, (int)x_v.w, sx);
+    return d_u - 32 * sx;
+}
+
+__device__ __forceinline__ float q6_k_repacked_oct_dot_q8_1_lane(
+    const giggle_block_q6_K_body208* __restrict__ row_bodies,
+    const half* __restrict__ row_ds,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    int b,
+    int num_blocks,
+    int lane
+) {
+    // 4 lanes per block -> 8 blocks per warp with 128-bit aligned uint4 loads
+    int b_idx = b + (lane >> 2);
+    if (b_idx >= num_blocks) return 0.0f;
+
+    int sub = lane & 3;
+    int n = sub >> 1;
+    int k_half = (sub & 1) * 16;
+    int is = sub & 1;
+
+    const giggle_block_q6_K_body208& body = row_bodies[b_idx];
+    float d = __half2float(row_ds[b_idx]);
+
+    uint4 ql_a = *reinterpret_cast<const uint4*>(body.ql + n * 64 + k_half);
+    uint4 ql_b = *reinterpret_cast<const uint4*>(body.ql + n * 64 + 32 + k_half);
+    uint4 qh16 = *reinterpret_cast<const uint4*>(body.qh + n * 32 + k_half);
+
+    const giggle_block_q8_1* x_blk = x_q8 + b_idx * 8 + n * 4;
+    uint4 x0 = *reinterpret_cast<const uint4*>(x_blk[0].qs + k_half);
+    uint4 x1 = *reinterpret_cast<const uint4*>(x_blk[1].qs + k_half);
+    uint4 x2 = *reinterpret_cast<const uint4*>(x_blk[2].qs + k_half);
+    uint4 x3 = *reinterpret_cast<const uint4*>(x_blk[3].qs + k_half);
+
+    int d0 = q6k_dp4a_sub16(ql_a, qh16, x0, 0, 0);
+    int d1 = q6k_dp4a_sub16(ql_b, qh16, x1, 0, 2);
+    int d2 = q6k_dp4a_sub16(ql_a, qh16, x2, 4, 4);
+    int d3 = q6k_dp4a_sub16(ql_b, qh16, x3, 4, 6);
+
+    float sc0 = (float)body.scales[n * 8 + 0 + is];
+    float sc2 = (float)body.scales[n * 8 + 2 + is];
+    float sc4 = (float)body.scales[n * 8 + 4 + is];
+    float sc6 = (float)body.scales[n * 8 + 6 + is];
+
+    return d * (
+        sc0 * x_blk[0].d * (float)d0 +
+        sc2 * x_blk[1].d * (float)d1 +
+        sc4 * x_blk[2].d * (float)d2 +
+        sc6 * x_blk[3].d * (float)d3
+    );
+}
+
+__device__ __forceinline__ float dot_row_q6_k_repacked_q8_1(
+    const void* __restrict__ W_repacked,
+    int row,
+    int M,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    int K,
+    int lane
+) {
+    int num_blocks = K / 256;
+    const auto* bodies = (const giggle_block_q6_K_body208*)W_repacked;
+    const half* ds = (const half*)(((const uint8_t*)W_repacked) + (size_t)M * num_blocks * sizeof(giggle_block_q6_K_body208));
+    const auto* row_bodies = bodies + (size_t)row * num_blocks;
+    const half* row_ds = ds + (size_t)row * num_blocks;
+
+    float acc = 0.0f;
+    for (int b = 0; b < num_blocks; b += 8) {
+        acc += q6_k_repacked_oct_dot_q8_1_lane(row_bodies, row_ds, x_q8, b, num_blocks, lane);
     }
     return warp_reduce_sum(acc);
 }

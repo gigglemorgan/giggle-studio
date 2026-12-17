@@ -89,6 +89,7 @@ template <int W_TYPE>
 __device__ __forceinline__ float dispatch_dot_row_q8_1(
     const void* __restrict__ W,
     int row,
+    int M,
     const giggle_block_q8_1* __restrict__ x_q8,
     int K,
     int lane
@@ -102,6 +103,8 @@ __device__ __forceinline__ float dispatch_dot_row_q8_1(
     } else if constexpr (W_TYPE == 12) {
         size_t row_bytes = (size_t)(K / 256) * sizeof(giggle_block_q4_K);
         return dot_row_q4_k_q8_1(((const uint8_t*)W) + (size_t)row * row_bytes, x_q8, K, lane);
+    } else if constexpr (W_TYPE == 114) {
+        return dot_row_q6_k_repacked_q8_1(W, row, M, x_q8, K, lane);
     } else {
         size_t row_bytes = (size_t)(K / 256) * sizeof(giggle_block_q6_K);
         return dot_row_q6_k_q8_1(((const uint8_t*)W) + (size_t)row * row_bytes, x_q8, K, lane);
@@ -125,7 +128,7 @@ __global__ void fused_lm_head_argmax_q8_1_stage1_kernel(
 
     FusedArgMaxPair best = {-3.4e38f, 0};
     for (int row = global_warp; row < M; row += total_warps) {
-        float val = dispatch_dot_row_q8_1<W_TYPE>(W, row, x_q8, K, lane);
+        float val = dispatch_dot_row_q8_1<W_TYPE>(W, row, M, x_q8, K, lane);
         if (lane == 0 && (val > best.val || (val == best.val && row < best.idx))) {
             best.val = val;
             best.idx = row;
@@ -266,6 +269,10 @@ int launch_lm_head_argmax_q8_1(
         );
     } else if (w_type == 14) {
         fused_lm_head_argmax_q8_1_stage1_kernel<14><<<grid_blocks, threads, 0, stream>>>(
+            W, xq, M, K, d_partial_vals, d_partial_ids
+        );
+    } else if (w_type == 114) {
+        fused_lm_head_argmax_q8_1_stage1_kernel<114><<<grid_blocks, threads, 0, stream>>>(
             W, xq, M, K, d_partial_vals, d_partial_ids
         );
     } else {
