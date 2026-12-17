@@ -140,19 +140,13 @@ __global__ void gemv_q5_0_f32_kernel(
     }
 }
 
-__device__ __forceinline__ float q5_0_oct_dot_q8_1_lane(
-    const block_q5_0* __restrict__ row_blocks,
-    const giggle_block_q8_1* __restrict__ x_q8,
-    int b,
-    int num_blocks,
-    int lane
+__device__ __forceinline__ float q5_0_sub_dot_with_x(
+    const block_q5_0& blk,
+    const giggle_block_q8_1& xb,
+    int x_lo,
+    int x_hi,
+    int sub
 ) {
-    // 4 lanes per block_q5_0 -> 8 blocks per warp
-    int b_idx = b + (lane >> 2);
-    int sub = lane & 3;
-    if (b_idx >= num_blocks) return 0.0f;
-
-    const block_q5_0& blk = row_blocks[b_idx];
     float d = __half2float(blk.d);
     int j = sub * 4;
 
@@ -171,16 +165,71 @@ __device__ __forceinline__ float q5_0_oct_dot_q8_1_lane(
     int w_lo = (int)((qs4 & 0x0F0F0F0Fu) | hlo_4);
     int w_hi = (int)(((qs4 >> 4) & 0x0F0F0F0Fu) | hhi_4);
 
-    const giggle_block_q8_1& xb = x_q8[b_idx];
-    int x_lo = *reinterpret_cast<const int*>(xb.qs + j);
-    int x_hi = *reinterpret_cast<const int*>(xb.qs + j + 16);
-
     int dot_u = __dp4a(w_lo, x_lo, 0) + __dp4a(w_hi, x_hi, 0);
     float acc = (d * xb.d) * (float)dot_u;
     if (sub == 0) {
         acc -= 16.0f * d * xb.s;
     }
     return acc;
+}
+
+__device__ __forceinline__ float q5_0_oct_dot_q8_1_lane(
+    const block_q5_0* __restrict__ row_blocks,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    int b,
+    int num_blocks,
+    int lane
+) {
+    // 4 lanes per block_q5_0 -> 8 blocks per warp
+    int b_idx = b + (lane >> 2);
+    int sub = lane & 3;
+    if (b_idx >= num_blocks) return 0.0f;
+
+    int j = sub * 4;
+    const giggle_block_q8_1& xb = x_q8[b_idx];
+    int x_lo = *reinterpret_cast<const int*>(xb.qs + j);
+    int x_hi = *reinterpret_cast<const int*>(xb.qs + j + 16);
+    return q5_0_sub_dot_with_x(row_blocks[b_idx], xb, x_lo, x_hi, sub);
+}
+
+template <int ArchPath>
+__global__ void gemv_gate_up_swiglu_q5_0_q8_1_kernel(
+    const void* __restrict__ W_gate,
+    const void* __restrict__ W_up,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    half* __restrict__ y,
+    int M,
+    int K
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane = threadIdx.x % WARP_SIZE;
+    if (warp_id >= M) return;
+
+    int num_blocks = K / QK5_0;
+    const block_q5_0* row_g = ((const block_q5_0*)W_gate) + (size_t)warp_id * num_blocks;
+    const block_q5_0* row_u = ((const block_q5_0*)W_up) + (size_t)warp_id * num_blocks;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    int sub = lane & 3;
+    int j = sub * 4;
+    for (int b = 0; b < num_blocks; b += 8) {
+        int b_idx = b + (lane >> 2);
+        if (b_idx < num_blocks) {
+            const giggle_block_q8_1& xb = x_q8[b_idx];
+            int x_lo = *reinterpret_cast<const int*>(xb.qs + j);
+            int x_hi = *reinterpret_cast<const int*>(xb.qs + j + 16);
+            acc_g += q5_0_sub_dot_with_x(row_g[b_idx], xb, x_lo, x_hi, sub);
+            acc_u += q5_0_sub_dot_with_x(row_u[b_idx], xb, x_lo, x_hi, sub);
+        }
+    }
+
+    acc_g = warp_reduce_sum(acc_g);
+    acc_u = warp_reduce_sum(acc_u);
+    if (lane == 0) {
+        float silu_g = acc_g / (1.0f + expf(-acc_g));
+        y[warp_id] = __float2half(silu_g * acc_u);
+    }
 }
 
 template <int ArchPath>
@@ -350,6 +399,30 @@ void launch_gemv_q5_0_q8_1(
         launch_gemv_q5_0_q8_1_arch<89>(W_blocks, x_q8, bias, residual, y, M, K, stream);
     } else {
         launch_gemv_q5_0_q8_1_arch<120>(W_blocks, x_q8, bias, residual, y, M, K, stream);
+    }
+}
+
+void launch_gemv_gate_up_swiglu_q5_0_q8_1(
+    const void* W_gate,
+    const void* W_up,
+    const void* x_q8,
+    half* y,
+    int M,
+    int K,
+    cudaStream_t stream
+) {
+    int path = giggle_active_arch_path();
+    int threads_per_block = (path == 75) ? 128 : 256;
+    int warps_per_block = threads_per_block / WARP_SIZE;
+    int num_blocks = (M + warps_per_block - 1) / warps_per_block;
+    if (path == 75) {
+        gemv_gate_up_swiglu_q5_0_q8_1_kernel<75><<<num_blocks, threads_per_block, 0, stream>>>(
+            W_gate, W_up, (const giggle_block_q8_1*)x_q8, y, M, K
+        );
+    } else {
+        gemv_gate_up_swiglu_q5_0_q8_1_kernel<120><<<num_blocks, threads_per_block, 0, stream>>>(
+            W_gate, W_up, (const giggle_block_q8_1*)x_q8, y, M, K
+        );
     }
 }
 

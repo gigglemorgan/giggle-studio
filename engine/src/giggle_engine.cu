@@ -22,6 +22,7 @@ void launch_gemv_f16_f32(const half* W, const half* x, float* y, int M, int K, c
 
 void launch_gemv_q5_0(const void* W_blocks, const half* x, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
 void launch_gemv_q5_0_q8_1(const void* W_blocks, const void* x_q8, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
+void launch_gemv_gate_up_swiglu_q5_0_q8_1(const void* W_gate, const void* W_up, const void* x_q8, half* y, int M, int K, cudaStream_t stream);
 void launch_gemv_q5_0_f32(const void* W_blocks, const half* x, float* y, int M, int K, cudaStream_t stream);
 
 void launch_gemv_q8_0(const void* W_blocks, const half* x, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
@@ -30,6 +31,7 @@ void launch_gemv_q8_0_f32(const void* W_blocks, const half* x, float* y, int M, 
 
 void launch_gemv_q4_k(const void* W_blocks, const half* x, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
 void launch_gemv_q4_k_q8_1(const void* W_blocks, const void* x_q8, const half* bias, const half* residual, half* y, int M, int K, cudaStream_t stream);
+void launch_gemv_gate_up_swiglu_q4_k_q8_1(const void* W_gate, const void* W_up, const void* x_q8, half* y, int M, int K, cudaStream_t stream);
 void launch_gemv_q4_k_f32(const void* W_blocks, const half* x, float* y, int M, int K, cudaStream_t stream);
 void launch_quantize_q8_1(const half* x, void* y_q8_1, int K, cudaStream_t stream);
 
@@ -1129,17 +1131,41 @@ int32_t giggle_decode_step(
                 1, hidden, eps, st
             );
         }
-        dispatch_gemv(layer.gate_weight, model->d_act_norm, ffn_q8, nullptr, nullptr, model->d_act_gate, st);
-        dispatch_gemv(layer.up_weight, model->d_act_norm, ffn_q8, nullptr, nullptr, model->d_act_up, st);
+        if (ffn_q8 && layer.gate_weight.type == 12 && layer.up_weight.type == 12 &&
+            layer.gate_weight.M == inter && layer.up_weight.M == inter) {
+            launch_gemv_gate_up_swiglu_q4_k_q8_1(
+                layer.gate_weight.d_ptr,
+                layer.up_weight.d_ptr,
+                ffn_q8,
+                model->d_act_gate,
+                inter,
+                hidden,
+                st
+            );
+        } else if (ffn_q8 && layer.gate_weight.type == 6 && layer.up_weight.type == 6 &&
+                   layer.gate_weight.M == inter && layer.up_weight.M == inter) {
+            launch_gemv_gate_up_swiglu_q5_0_q8_1(
+                layer.gate_weight.d_ptr,
+                layer.up_weight.d_ptr,
+                ffn_q8,
+                model->d_act_gate,
+                inter,
+                hidden,
+                st
+            );
+        } else {
+            dispatch_gemv(layer.gate_weight, model->d_act_norm, ffn_q8, nullptr, nullptr, model->d_act_gate, st);
+            dispatch_gemv(layer.up_weight, model->d_act_norm, ffn_q8, nullptr, nullptr, model->d_act_up, st);
 
-        // 2h. SwiGLU activation (in-place into d_act_gate)
-        launch_swiglu(
-            model->d_act_gate,
-            model->d_act_up,
-            model->d_act_gate,
-            inter,
-            st
-        );
+            // 2h. SwiGLU activation (in-place into d_act_gate)
+            launch_swiglu(
+                model->d_act_gate,
+                model->d_act_up,
+                model->d_act_gate,
+                inter,
+                st
+            );
+        }
 
         // 2i. Down projection + Residual addition: d_act_x += mlp_out @ W_down
         const void* down_q8 = nullptr;

@@ -241,22 +241,15 @@ __device__ __forceinline__ float q4_k_block_dot_q8_1_warp(
     return acc;
 }
 
-__device__ __forceinline__ float q4_k_quad_dot_q8_1_lane(
-    const block_q4_K* __restrict__ row_blocks,
-    const giggle_block_q8_1* __restrict__ x_q8,
-    int b,
-    int num_blocks,
-    int lane
+__device__ __forceinline__ float q4_k_sub_dot_with_x(
+    const block_q4_K& blk,
+    const giggle_block_q8_1& x0,
+    const giggle_block_q8_1& x1,
+    uint4 x_lo,
+    uint4 x_hi,
+    int j,
+    int sub
 ) {
-    // 8 lanes per block_q4_K -> 4 blocks processed in parallel per warp with 128-bit uint4 loads
-    int b_idx = b + (lane >> 3);
-    if (b_idx >= num_blocks) return 0.0f;
-
-    int sub = lane & 7;         // 0..7 (16B slice of qs[128])
-    int j = sub >> 1;           // 0..3
-    int h_off = (sub & 1) * 16; // 0 or 16
-
-    const block_q4_K& blk = row_blocks[b_idx];
     uint4 hdr = *reinterpret_cast<const uint4*>(&blk);
     half2 d_dmin = *reinterpret_cast<const half2*>(&hdr.x);
     float d = __half2float(__low2half(d_dmin));
@@ -267,12 +260,6 @@ __device__ __forceinline__ float q4_k_quad_dot_q8_1_lane(
     get_scale_min_k4_u32(j * 2 + 1, hdr.y, hdr.z, hdr.w, sc2, m2);
 
     uint4 q16 = *reinterpret_cast<const uint4*>(blk.qs + sub * 16);
-    const giggle_block_q8_1* x_blk = x_q8 + b_idx * 8;
-    const giggle_block_q8_1& x0 = x_blk[j * 2 + 0];
-    const giggle_block_q8_1& x1 = x_blk[j * 2 + 1];
-
-    uint4 x_lo = *reinterpret_cast<const uint4*>(x0.qs + h_off);
-    uint4 x_hi = *reinterpret_cast<const uint4*>(x1.qs + h_off);
 
     int dot_lo = __dp4a((int)(q16.x & 0x0F0F0F0Fu), (int)x_lo.x, 0);
     dot_lo     = __dp4a((int)(q16.y & 0x0F0F0F0Fu), (int)x_lo.y, dot_lo);
@@ -290,6 +277,75 @@ __device__ __forceinline__ float q4_k_quad_dot_q8_1_lane(
         acc -= dmin * ((float)m1 * x0.s + (float)m2 * x1.s);
     }
     return acc;
+}
+
+__device__ __forceinline__ float q4_k_quad_dot_q8_1_lane(
+    const block_q4_K* __restrict__ row_blocks,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    int b,
+    int num_blocks,
+    int lane
+) {
+    // 8 lanes per block_q4_K -> 4 blocks processed in parallel per warp with 128-bit uint4 loads
+    int b_idx = b + (lane >> 3);
+    if (b_idx >= num_blocks) return 0.0f;
+
+    int sub = lane & 7;         // 0..7 (16B slice of qs[128])
+    int j = sub >> 1;           // 0..3
+    int h_off = (sub & 1) * 16; // 0 or 16
+
+    const giggle_block_q8_1* x_blk = x_q8 + b_idx * 8;
+    const giggle_block_q8_1& x0 = x_blk[j * 2 + 0];
+    const giggle_block_q8_1& x1 = x_blk[j * 2 + 1];
+
+    uint4 x_lo = *reinterpret_cast<const uint4*>(x0.qs + h_off);
+    uint4 x_hi = *reinterpret_cast<const uint4*>(x1.qs + h_off);
+
+    return q4_k_sub_dot_with_x(row_blocks[b_idx], x0, x1, x_lo, x_hi, j, sub);
+}
+
+template <int ArchPath>
+__global__ void gemv_gate_up_swiglu_q4_k_q8_1_kernel(
+    const void* __restrict__ W_gate,
+    const void* __restrict__ W_up,
+    const giggle_block_q8_1* __restrict__ x_q8,
+    half* __restrict__ y,
+    int M,
+    int K
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane = threadIdx.x % WARP_SIZE;
+    if (warp_id >= M) return;
+
+    int num_blocks = K / QK_K;
+    const block_q4_K* row_g = ((const block_q4_K*)W_gate) + (size_t)warp_id * num_blocks;
+    const block_q4_K* row_u = ((const block_q4_K*)W_up) + (size_t)warp_id * num_blocks;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    int sub = lane & 7;
+    int j = sub >> 1;
+    int h_off = (sub & 1) * 16;
+
+    for (int b = 0; b < num_blocks; b += 4) {
+        int b_idx = b + (lane >> 3);
+        if (b_idx < num_blocks) {
+            const giggle_block_q8_1* x_blk = x_q8 + b_idx * 8;
+            const giggle_block_q8_1& x0 = x_blk[j * 2 + 0];
+            const giggle_block_q8_1& x1 = x_blk[j * 2 + 1];
+            uint4 x_lo = *reinterpret_cast<const uint4*>(x0.qs + h_off);
+            uint4 x_hi = *reinterpret_cast<const uint4*>(x1.qs + h_off);
+            acc_g += q4_k_sub_dot_with_x(row_g[b_idx], x0, x1, x_lo, x_hi, j, sub);
+            acc_u += q4_k_sub_dot_with_x(row_u[b_idx], x0, x1, x_lo, x_hi, j, sub);
+        }
+    }
+
+    acc_g = warp_reduce_sum(acc_g);
+    acc_u = warp_reduce_sum(acc_u);
+    if (lane == 0) {
+        float silu_g = acc_g / (1.0f + expf(-acc_g));
+        y[warp_id] = __float2half(silu_g * acc_u);
+    }
 }
 
 template <int ArchPath>
@@ -479,6 +535,30 @@ void launch_gemv_q4_k_q8_1(
         launch_gemv_q4_k_q8_1_arch<89>(W_blocks, x_q8, bias, residual, y, M, K, stream);
     } else {
         launch_gemv_q4_k_q8_1_arch<120>(W_blocks, x_q8, bias, residual, y, M, K, stream);
+    }
+}
+
+void launch_gemv_gate_up_swiglu_q4_k_q8_1(
+    const void* W_gate,
+    const void* W_up,
+    const void* x_q8,
+    half* y,
+    int M,
+    int K,
+    cudaStream_t stream
+) {
+    int path = giggle_active_arch_path();
+    int threads_per_block = (path == 75) ? 128 : 256;
+    int warps_per_block = threads_per_block / WARP_SIZE;
+    int num_blocks = (M + warps_per_block - 1) / warps_per_block;
+    if (path == 75) {
+        gemv_gate_up_swiglu_q4_k_q8_1_kernel<75><<<num_blocks, threads_per_block, 0, stream>>>(
+            W_gate, W_up, (const giggle_block_q8_1*)x_q8, y, M, K
+        );
+    } else {
+        gemv_gate_up_swiglu_q4_k_q8_1_kernel<120><<<num_blocks, threads_per_block, 0, stream>>>(
+            W_gate, W_up, (const giggle_block_q8_1*)x_q8, y, M, K
+        );
     }
 }
 

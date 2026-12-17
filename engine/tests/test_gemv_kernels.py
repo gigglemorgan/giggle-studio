@@ -251,6 +251,51 @@ def test_q6_k_repacked_128bit_q8_1_against_ggml() -> None:
     pytest.fail("blk.11.ffn_down.weight not found")
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not CAN_TEST, reason="libgiggle_engine.so, CUDA, or test model not available")
+def test_fused_gate_up_swiglu_against_ggml() -> None:
+    lib = ctypes.CDLL(str(LIB_PATH))
+    cudart = ctypes.CDLL("libcudart.so")
+    lib.launch_quantize_q8_1.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
+    lib.launch_gemv_gate_up_swiglu_q5_0_q8_1.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+    ]
+    reader = gguf.GGUFReader(str(MODEL_PATH))
+    tensors = {t.name: t for t in reader.tensors}
+    tg = tensors["blk.0.ffn_gate.weight"]
+    tu = tensors["blk.0.ffn_up.weight"]
+    k_dim, m_dim = int(tg.shape[0]), int(tg.shape[1])
+    deq_g = gguf.quants.dequantize(tg.data, tg.tensor_type)
+    deq_u = gguf.quants.dequantize(tu.data, tu.tensor_type)
+    rng = np.random.default_rng(999)
+    x = rng.normal(0.0, 0.5, size=(k_dim,)).astype(np.float16)
+    g_ref = deq_g.dot(x.astype(np.float32))
+    u_ref = deq_u.dot(x.astype(np.float32))
+    ref = (g_ref / (1.0 + np.exp(-g_ref))) * u_ref
+
+    raw_g = np.ascontiguousarray(tg.data)
+    raw_u = np.ascontiguousarray(tu.data)
+    d_g, d_u, d_x, d_q8, d_y = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    y_gpu = np.zeros(m_dim, dtype=np.float16)
+    for ptr, sz in ((d_g, raw_g.nbytes), (d_u, raw_u.nbytes), (d_x, x.nbytes), (d_q8, (k_dim // 32) * 48), (d_y, y_gpu.nbytes)):
+        assert cudart.cudaMalloc(ctypes.byref(ptr), ctypes.c_size_t(sz)) == 0
+    try:
+        assert cudart.cudaMemcpy(d_g, raw_g.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(raw_g.nbytes), 1) == 0
+        assert cudart.cudaMemcpy(d_u, raw_u.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(raw_u.nbytes), 1) == 0
+        assert cudart.cudaMemcpy(d_x, x.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(x.nbytes), 1) == 0
+        lib.launch_quantize_q8_1(d_x, d_q8, k_dim, None)
+        lib.launch_gemv_gate_up_swiglu_q5_0_q8_1(d_g, d_u, d_q8, d_y, m_dim, k_dim, None)
+        assert cudart.cudaDeviceSynchronize() == 0
+        assert cudart.cudaMemcpy(y_gpu.ctypes.data_as(ctypes.c_void_p), d_y, ctypes.c_size_t(y_gpu.nbytes), 2) == 0
+    finally:
+        for ptr in (d_g, d_u, d_x, d_q8, d_y):
+            cudart.cudaFree(ptr)
+    y_f32 = y_gpu.astype(np.float32)
+    cos = float(np.dot(y_f32, ref) / ((np.linalg.norm(y_f32) + 1e-12) * (np.linalg.norm(ref) + 1e-12)))
+    assert cos > 0.998, f"fused gate+up+swiglu cosine sim too low: {cos}"
+
+
 if __name__ == "__main__":
     test_quantized_gemv_kernels_against_ggml()
     print("All quantized GEMV kernel checks passed.")
