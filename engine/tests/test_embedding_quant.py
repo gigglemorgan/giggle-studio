@@ -211,3 +211,61 @@ def test_host_embd_matches_gpu_quantized_embd() -> None:
     assert logits1_gpu is not None and logits1_host is not None
     assert np.allclose(logits_gpu, logits_host, atol=1e-4)
     assert np.allclose(logits1_gpu, logits1_host, atol=1e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not CAN_TEST, reason="libgiggle_engine.so, CUDA, or test model not available")
+def test_tied_gguf_with_host_embd_flag_end_to_end(tmp_path: Path) -> None:
+    """Prove truly tied GGUFs (no output.weight) safely disable host_embd and share GPU weights."""
+    r05 = gguf.GGUFReader(str(MODEL_05B))
+    emb_t = next(t for t in r05.tensors if t.name == "blk.0.attn_q.weight")
+    hidden = int(emb_t.shape[0])
+    vocab = int(emb_t.shape[1])
+
+    tied_path = tmp_path / "synthetic_tied_q4k.gguf"
+    writer = gguf.GGUFWriter(str(tied_path), "qwen2")
+    writer.add_uint32("qwen2.block_count", 0)
+    writer.add_uint32("qwen2.embedding_length", hidden)
+    writer.add_uint32("qwen2.feed_forward_length", 256)
+    writer.add_uint32("qwen2.attention.head_count", 4)
+    writer.add_uint32("qwen2.attention.head_count_kv", 2)
+    writer.add_uint32("qwen2.attention.key_length", hidden // 4)
+    writer.add_float32("qwen2.attention.layer_norm_rms_epsilon", 1e-6)
+    writer.add_float32("qwen2.rope.freq_base", 1000000.0)
+    writer.add_tensor(
+        "token_embd.weight",
+        np.ascontiguousarray(emb_t.data),
+        raw_dtype=emb_t.tensor_type,
+    )
+    ones_norm = np.ones(hidden, dtype=np.float32)
+    writer.add_tensor(
+        "output_norm.weight",
+        ones_norm,
+        raw_shape=(hidden,),
+        raw_dtype=gguf.GGMLQuantizationType.F32,
+    )
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    eng = GiggleEngine(tied_path, precision="native", max_seq_len=32, host_embd=True)
+    try:
+        assert eng.host_embd is False
+        bd = eng.get_vram_breakdown()
+        assert bd["weights_embd_bytes"] == int(emb_t.n_bytes)
+        assert bd["weights_output_bytes"] == hidden * 2
+
+        tok, logits = eng.prefill_sample([42], return_logits=True)
+        assert logits is not None
+        w_f32 = gguf.quants.dequantize(emb_t.data, emb_t.tensor_type).astype(np.float32)
+        x = w_f32[42]
+        x_norm = x / np.sqrt(np.mean(x * x) + 1e-6)
+        ref_logits = w_f32 @ x_norm
+        assert tok == int(np.argmax(ref_logits))
+        cos = float(
+            np.dot(logits, ref_logits) / (np.linalg.norm(logits) * np.linalg.norm(ref_logits))
+        )
+        assert cos > 0.9999
+    finally:
+        eng.close()

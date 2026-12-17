@@ -611,12 +611,15 @@ def _run_engine_pass(
         from engine.python.giggle_engine import GiggleEngine
 
         precision = "f16" if args.quant_type.upper() == "F16" else "native"
-        print(f"[PASS 1/2] Initializing GiggleEngine ({args.model}, precision={precision})...")
+        print(
+            f"[PASS 1/2] Initializing GiggleEngine ({args.model}, precision={precision}, host_embd={args.host_embd})..."
+        )
         engine = GiggleEngine(
             args.model,
             precision=precision,
             max_seq_len=n_ctx,
             limit_layers=args.limit_layers,
+            host_embd=args.host_embd,
         )
         try:
             vocab_size = int(engine.config["vocab_size"])
@@ -985,6 +988,11 @@ def main() -> None:
         help="Optional limit on number of hidden layers to load",
     )
     parser.add_argument(
+        "--host-embd",
+        action="store_true",
+        help="Keep untied token_embd.weight in host mmap memory instead of GPU VRAM",
+    )
+    parser.add_argument(
         "--quant-type",
         type=str,
         default="Q4_K_M",
@@ -1133,6 +1141,8 @@ def main() -> None:
                 sub_cmd.extend(["--prompt-file", args.prompt_file])
             if args.limit_layers is not None:
                 sub_cmd.extend(["--limit-layers", str(args.limit_layers)])
+            if args.host_embd:
+                sub_cmd.append("--host-embd")
             if args.skip_generation:
                 sub_cmd.append("--skip-generation")
             subprocess.run(sub_cmd, check=True)

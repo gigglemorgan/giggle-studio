@@ -139,12 +139,19 @@ def _compute_stats(values: list[float]) -> tuple[float, float, float, float, flo
 
 
 def _worker_giggle_bench(
-    model_path: str, n_ctx: int, prompt_len: int, gen_len: int, pp_len: int, runs: int, warmup: int
+    model_path: str,
+    n_ctx: int,
+    prompt_len: int,
+    gen_len: int,
+    pp_len: int,
+    runs: int,
+    warmup: int,
+    host_embd: bool = False,
 ) -> None:
     """Isolated worker timing GiggleEngine using exact protocol parity with llama_probe."""
     from engine.python.giggle_engine import GiggleEngine
 
-    engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx)
+    engine = GiggleEngine(model_path, precision="native", max_seq_len=n_ctx, host_embd=host_embd)
     try:
         prompt = [100 + i * 7 for i in range(prompt_len)]
 
@@ -226,7 +233,14 @@ def _worker_giggle_bench(
 
 
 def _run_giggle_bench_subprocess(
-    model_path: str, n_ctx: int, prompt_len: int, gen_len: int, pp_len: int, runs: int, warmup: int
+    model_path: str,
+    n_ctx: int,
+    prompt_len: int,
+    gen_len: int,
+    pp_len: int,
+    runs: int,
+    warmup: int,
+    host_embd: bool = False,
 ) -> dict[str, Any]:
     cmd = [
         sys.executable,
@@ -247,6 +261,8 @@ def _run_giggle_bench_subprocess(
         "--warmup",
         str(warmup),
     ]
+    if host_embd:
+        cmd.append("--host-embd")
     out = subprocess.check_output(cmd, text=True).strip()
     return json.loads(out.splitlines()[-1])
 
@@ -451,6 +467,7 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--flash-attn", type=str, default="auto", choices=["auto", "on", "off"])
     parser.add_argument("--skip-llama-bench", action="store_true")
+    parser.add_argument("--host-embd", action="store_true")
     parser.add_argument("--output-csv", type=str, default="docs/benchmarks/m1b_comparison.csv")
     parser.add_argument("--output-json", type=str, default="docs/benchmarks/m1b_comparison.json")
     parser.add_argument("--worker-giggle", action="store_true", help=argparse.SUPPRESS)
@@ -467,6 +484,7 @@ def main() -> None:
             args.pp_len,
             args.runs,
             args.warmup,
+            host_embd=args.host_embd,
         )
         return
 
@@ -516,6 +534,7 @@ def main() -> None:
             args.pp_len,
             args.runs,
             args.warmup,
+            host_embd=args.host_embd,
         )
         time.sleep(1.0)
 

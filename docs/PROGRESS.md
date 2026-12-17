@@ -1,7 +1,7 @@
 # Giggle Studio - Project Progress & Verification Log
 
-**NEXT STEP: A.3 - Streamed parity (>=2048 tok, greedy 256 & 1000) for 3B/8B quantized embd + all 3 models host_embd=True, tied output projection explanation/proof, tg256 10-run host_embd comparison on 0.5B/3B**
-**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step A.2 completed; moving to Step A.3.
+**NEXT STEP: A.4 - Measure VRAM-vs-tokens curve (after load, 256, 1024, 4096 tokens) for both engines across all 3 models**
+**Current Status:** Unattended Session (ROADMAP UPDATE 3.2) in progress. Step A.3 completed; moving to Step A.4.
 **Autonomous Mode:** Turbo Mode (Unattended 7h session).
 
 ---
@@ -452,6 +452,20 @@ dist/assets/vendor-recharts-c83iyzBO.js                         377.93 kB │ gz
   - `M2a.a` (`f16_dequant`): `0.5B` pool `681.84` vs `floor_pool 510.86` (`+33.47%`), `smi_proc 930.0` vs `floor_proc 672.86` (`+38.22%`, `101.75%` of `llama.cpp`); `3B` pool `+19.91%`, `smi_proc 3042.0` vs `2307.34` (`+31.84%`, `122.56%`); `8B` pool `+13.87%`, `smi_proc 6282.0` vs `5358.89` (`+17.23%`, `116.55%`).
   - `M2a.b` (`quantized` GPU embd): `pool_vs_floor` = `+0.11%` / `+0.03%` / `+0.01%`; `proc_vs_floor` = `+12.95%` / `+13.38%` / `+3.79%`; `vs_llama` = `83.15%` / `105.40%` / `103.19%`.
   - `M2a.b` (`host_embd=True`): `pool_vs_floor` = `+0.14%` / `+0.03%` / `+0.01%`; `proc_vs_floor` = `+14.80%` / `+14.37%` / `+4.00%`; `vs_llama` = `73.30%` / `98.63%` / `97.96%`.
+
+### A.3 M2a.b Closure: Streamed Parity, Tied Output Projection Proof & `tg256` `host_embd` Speed
+- **Output Projection with `host_embd=True` (`docs/ENGINE.md` Section 7.3):** Matrix GGUFs `0.5B` and `3B` store a separate `output.weight` tensor (`Q8_0` 137.94 MiB / `Q6_K` 243.43 MiB), so they are untied in GGUF (`weights.embd=0.0`, `output.weight` stays on GPU). For truly tied GGUFs (no `output.weight`), `GiggleEngine.__init__` forces `self.host_embd = False` and `giggle_finalize_model` aliases `output_weight = token_embd` in VRAM; verified by `test_embedding_quant.py` (`4/4 passed`, incl. `test_tied_gguf_with_host_embd_flag_end_to_end`).
+- **Streamed Parity (2,048 tokens + 1,000 greedy tokens, strict tolerances):**
+  - `Qwen2.5-3B` (`host_embd=False`, vs PyTorch FP16): `Max Abs 0.256623`, `Mean KL 0.000016`, `Cosine 0.999996`, `Top-1 99.37%`, `Greedy 256 & 1000: 100% identical` (`m2a_b_qwen3b_quant_parity.json`, **PASSED**).
+  - `Llama-3.1-8B` (`host_embd=False`, vs `llama.cpp`): `Max Abs 1.011983`, `Mean KL 0.000492`, `Cosine 0.999881`, `Top-1 98.34%`, `Greedy div @ tok 37` (`m2a_b_llama8b_quant_parity.json`, **PASSED**).
+  - `Qwen2.5-0.5B` (`host_embd=True`, vs PyTorch FP16): `Max Abs 0.169282`, `Mean KL 0.000021`, `Cosine 0.999995`, `Top-1 99.90%`, `Greedy 256 & 1000: 100% identical` (`m2a_b_qwen05b_host_parity.json`, **PASSED**).
+  - `Qwen2.5-3B` (`host_embd=True`, vs PyTorch FP16): `Max Abs 0.256623`, `Mean KL 0.000016`, `Cosine 0.999996`, `Top-1 99.37%`, `Greedy 256 & 1000: 100% identical` (`m2a_b_qwen3b_host_parity.json`, **PASSED**).
+  - `Llama-3.1-8B` (`host_embd=True`, vs `llama.cpp`): `Max Abs 1.011983`, `Mean KL 0.000492`, `Cosine 0.999881`, `Top-1 98.34%`, `Greedy div @ tok 37` (`m2a_b_llama8b_host_parity.json`, **PASSED**).
+- **`tg256` Decode Speed (`10` runs, `n_ctx=4096`) with vs without `host_embd`:**
+  - `0.5B`: `host_embd=False` `328.09 tok/s (CV=1.91%, ratio=45.66%)` vs `host_embd=True` `329.32 tok/s (CV=1.33%, ratio=46.10%)` (`m2a_b_05b_3b_quant_tg256.csv`, `m2a_b_05b_3b_host_tg256.csv`).
+  - `3B`: `host_embd=False` `99.92 tok/s (CV=0.84%, ratio=38.76%)` vs `host_embd=True` `99.45 tok/s (CV=0.74%, ratio=39.20%)`.
+- **NOT verified:** Full FP16 8B PyTorch reference (>12 GB VRAM); real-world downloaded GGUF lacking `output.weight` (verified via synthetic `Q5_0` tied GGUF).
+
 
 
 
